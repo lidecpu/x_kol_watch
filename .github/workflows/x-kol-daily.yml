@@ -1,223 +1,114 @@
-name: X KOL Daily
-run-name: X KOL Daily ${{ inputs.send_once_key || github.event_name }}
-
-on:
-  workflow_dispatch:
-    inputs:
-      market_preview:
-        description: Build a fresh market preview without sending Telegram
-        required: false
-        default: false
-        type: boolean
-      scan_kol:
-        description: Run the X KOL scan for a manual probe
-        required: false
-        default: false
-        type: boolean
-      send_kol:
-        description: Send the manual KOL probe report to Telegram
-        required: false
-        default: false
-        type: boolean
-      max_kols:
-        description: Maximum KOLs for a manual scan (0 scans all)
-        required: false
-        default: 0
-        type: number
-      send_once_key:
-        description: Stable Telegram idempotency key supplied by the trigger
-        required: false
-        type: string
-
-concurrency:
-  group: x-kol-daily
-  cancel-in-progress: false
-
+name: FxEmbed timeline probe
+run-name: FxEmbed public timelines (40 accounts)
+on: workflow_dispatch
 permissions:
-  actions: read
   contents: read
-
 jobs:
-  scan:
-    if: ${{ github.ref == 'refs/heads/main' }}
+  probe:
+    if: startsWith(github.ref, 'refs/heads/probe/fxembed-')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      X_AUTH: ${{ secrets.X_AUTH }}
-      X_CT0: ${{ secrets.X_CT0 }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      SEND_ONCE_KEY: ${{ inputs.send_once_key }}
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
         with:
-          python-version: "3.14.6"
-          cache: pip
-
-      - name: Restore tweet cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            cache
-          key: x-kol-cache-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            x-kol-cache-
-
-      - name: Restore Playwright browser cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            playwright-${{ runner.os }}-chromium-
-
-      - name: Validate secrets
-        shell: bash
+          persist-credentials: false
+      - name: Check live public timelines
         run: |
-          missing=0
-          for key in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
-            if [ -z "${!key}" ]; then
-              echo "::error::Missing required secret: $key"
-              missing=1
-            fi
-          done
-          exit "$missing"
+          python3 -u - <<'PY'
+          from collections import Counter
+          from datetime import datetime, timezone
+          import json
+          from pathlib import Path
+          import re
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-      - name: Install Playwright
-        run: |
-          python -m pip install -r requirements.txt
-          python -m playwright install chromium
+          handles = list(dict.fromkeys(
+              handle.lower() for handle in re.findall(
+                  r"^[^|\r\n]+\|\s*@([A-Za-z0-9_]{1,15})\s*\|",
+                  Path("kols.txt").read_text(encoding="utf-8-sig"), re.M,
+              )
+          ))[:40]
+          if len(handles) != 40:
+              raise SystemExit(f"Expected 40 unique public handles; found {len(handles)}")
 
-      - name: Send report
-        shell: bash
-        env:
-          MAX_KOLS: ${{ inputs.max_kols || '0' }}
-        run: |
-          if [ "${{ inputs.scan_kol }}" = "true" ]; then
-            if [ "${{ inputs.send_kol }}" = "true" ]; then
-              cmd=(python x_kol_daily.py --send)
-              mode="kol-scan-and-send"
-            else
-              cmd=(python x_kol_daily.py --no-send)
-              mode="kol-scan-only"
-            fi
-            if ! [[ "$MAX_KOLS" =~ ^[0-9]+$ ]]; then
-              echo "::error::max_kols must be a non-negative integer"
-              exit 1
-            fi
-            cmd+=(--max-kols "$MAX_KOLS")
-          else
-            if [ "${{ inputs.market_preview }}" = "true" ]; then
-              cmd=(python x_kol_daily.py --market-only --no-send --telegram-preview)
-              mode="market-preview"
-            else
-              cmd=(python x_kol_daily.py --market-only --send)
-              mode="market-only"
-            fi
-          fi
-          if [ -n "$SEND_ONCE_KEY" ]; then
-            cmd+=(--send-once-key "$SEND_ONCE_KEY")
-          fi
-          echo "mode=$mode"
-          printf 'command:'
-          printf ' %q' "${cmd[@]}"
-          printf '\n'
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
 
-          set -o pipefail
-          set +e
-          "${cmd[@]}" 2>&1 | tee run.log
-          status="${PIPESTATUS[0]}"
-          set -e
-          market_summary="$(grep -F '{"market":' run.log | tail -n 1 || true)"
-          if [ -n "$market_summary" ]; then
-            {
-              echo "### Market data status"
-              echo
-              echo '```json'
-              echo "$market_summary"
-              echo '```'
-              echo
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$status" != "0" ]; then
-            {
-              echo "### X KOL watcher failed"
-              echo
-              echo '```text'
-              tail -n 200 run.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            tail -n 60 run.log | while IFS= read -r line; do
-              line="${line//'%'/'%25'}"
-              line="${line//$'\r'/'%0D'}"
-              line="${line//$'\n'/'%0A'}"
-              echo "::error title=X KOL watcher failed::$line"
-            done
-            exit "$status"
-          fi
+          def emit(data):
+              print(json.dumps(data, separators=(",", ":")), flush=True)
 
-          {
-            echo "### X KOL watcher completed"
-            echo
-            scan_summary="$(grep -F '{"scan":' run.log | tail -n 1 || true)"
-            if [ -n "$scan_summary" ]; then
-              echo "#### Scan summary"
-              echo
-              echo '```json'
-              echo "$scan_summary"
-              echo '```'
-              echo
-            fi
-            scan_errors="$(grep -F '[scan-error]' run.log || true)"
-            if [ -n "$scan_errors" ]; then
-              echo "#### Scan errors"
-              echo
-              echo '```text'
-              echo "$scan_errors"
-              echo '```'
-              echo
-            fi
-            scan_unavailable="$(grep -F '[scan-unavailable]' run.log || true)"
-            if [ -n "$scan_unavailable" ]; then
-              echo "#### Unavailable accounts"
-              echo
-              echo '```text'
-              echo "$scan_unavailable"
-              echo '```'
-              echo
-            fi
-            echo "#### Log tail"
-            echo
-            echo '```text'
-            tail -n 40 run.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$scan_errors" ]; then
-            scan_error_count="$(printf '%s\n' "$scan_errors" | grep -c .)"
-            echo "::warning title=X KOL partial scan::$scan_error_count KOL scan(s) failed; see job summary"
-          fi
-
-      - name: Save tweet cache
-        if: ${{ always() && inputs.market_preview != true && hashFiles('cache/**') != '' }}
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            cache
-          key: x-kol-cache-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Upload run diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: x-kol-run-${{ github.run_id }}
-          retention-days: 14
-          if-no-files-found: ignore
-          path: |
-            run.log
-            reports/*.md
-            state/*.json
-            cache/sent.json
+          opener = build_opener(NoRedirect)
+          start = time.monotonic()
+          now = int(time.time())
+          counts = Counter()
+          consecutive_errors = 0
+          stopped = None
+          for position, handle in enumerate(handles, 1):
+              if position > 1:
+                  time.sleep(1)
+              record = {"position": position, "handle": handle}
+              request = Request(
+                  f"https://api.fxtwitter.com/2/profile/{handle}/statuses?count=20",
+                  headers={"Accept": "application/json", "User-Agent": "X-KOL-Watch-public-source-check/1.0"},
+              )
+              try:
+                  with opener.open(request, timeout=8) as response:
+                      record["http_status"] = response.status
+                      if response.status != 200 or response.headers.get_content_type() != "application/json":
+                          raise ValueError("unexpected response")
+                      payload = json.loads(response.read(2_000_001))
+                  if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+                      raise ValueError("invalid timeline")
+                  if payload.get("code") != 200:
+                      if payload.get("code") in (401, 403, 429):
+                          stopped = f"api_{payload['code']}"
+                      raise ValueError("unexpected API status")
+                  timestamps = {}
+                  for post in payload["results"]:
+                      if not isinstance(post, dict) or not isinstance(post.get("author"), dict):
+                          continue
+                      author = post["author"].get("screen_name")
+                      stamp = post.get("created_timestamp")
+                      ident = post.get("id")
+                      if (isinstance(author, str) and author.lower() == handle
+                          and isinstance(ident, str) and ident.isdecimal()
+                          and type(stamp) is int and 0 < stamp <= now + 300
+                          and isinstance(post.get("text"), str)):
+                          timestamps[ident] = stamp
+                  newest = max(timestamps.values(), default=None)
+                  record.update(
+                      result_count=len(payload["results"]),
+                      own_posts=len(timestamps),
+                      recent_own_posts=sum(now - 86400 <= stamp for stamp in timestamps.values()),
+                      newest_utc=datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None,
+                      outcome="verified_posts" if timestamps else "no_verified_posts",
+                  )
+              except HTTPError as exc:
+                  record.update(http_status=exc.code, outcome="http_error")
+                  if exc.code in (401, 403, 429) or 300 <= exc.code < 400:
+                      stopped = f"http_{exc.code}"
+              except (URLError, TimeoutError, ValueError, OSError) as exc:
+                  record.update(outcome="invalid_or_unreachable", error_type=type(exc).__name__)
+              emit(record)
+              outcome = record["outcome"]
+              counts[outcome] += 1
+              if outcome == "verified_posts":
+                  counts["recent_accounts"] += bool(record["recent_own_posts"])
+                  consecutive_errors = 0
+              elif outcome == "no_verified_posts":
+                  consecutive_errors = 0
+              else:
+                  consecutive_errors += 1
+              if stopped or consecutive_errors >= 3:
+                  stopped = stopped or "three_consecutive_errors"
+                  break
+          emit({
+              "planned": len(handles), "attempted": position, "outcomes": dict(counts),
+              "stop": stopped, "seconds": round(time.monotonic() - start, 1),
+              "scope": "one_live_page_per_account_no_cache_not_coverage_proof",
+          })
+          raise SystemExit(0 if position == len(handles) and counts["verified_posts"] == len(handles) else 1)
+          PY
