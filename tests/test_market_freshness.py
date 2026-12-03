@@ -333,6 +333,61 @@ class TreasuryDateTests(unittest.TestCase):
                 market.fetch_us_treasury_yields()
 
 
+class HoldingsSourceTests(unittest.TestCase):
+    def test_bitmine_reads_only_newest_dated_holdings_release(self):
+        base = "https://www.prnewswire.com/news-releases/"
+        newest = base + "bitmine-current-302952312.html?tc=eml_cleartime"
+        links = (
+            f'<a href="{base}bitmine-old-302947714.html">Bitmine ETH Holdings'
+            ' Press Release•November 23, 2026</a>'
+            f'<a href="{base}bitmine-dividend-302950029.html">Bitmine Dividend'
+            ' Press Release•December 1, 2026</a>'
+            f'<a href="{newest}">Bitmine ETH Holdings Press Release•November 30, 2026</a>'
+        ).encode()
+        newest_release = (
+            "<p>November 30, 2026 /PRNewswire/</p>"
+            "<p>As of November 29, 2026, the Company's crypto holdings are comprised of 6,093,204 ETH. "
+            "ETH holdings are 4.98% of the ETH supply. "
+            "Over the past week, we acquired 7,640 ETH. Total staked ETH stands at 5,227,037.</p>"
+        ).encode()
+        for release in (newest_release, b"<p>Incomplete latest disclosure</p>"):
+            with self.subTest(complete=release == newest_release):
+                def open_url(request, **kwargs):
+                    if request.full_url == market.BITMINE_INVESTOR_RELATIONS_URL:
+                        return io.BytesIO(links)
+                    self.assertEqual(request.full_url, newest)
+                    return io.BytesIO(release)
+
+                with patch.object(market.urllib.request, "urlopen", side_effect=open_url) as opened:
+                    if release == newest_release:
+                        row = market.fetch_bitmine_eth()
+                        self.assertEqual((row["record_date"], row["holdings"]), (dt.date(2026, 11, 30), 6093204))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "incomplete BitMine"):
+                            market.fetch_bitmine_eth()
+                self.assertEqual(opened.call_count, 2)
+
+    def test_strategy_stops_at_first_rate_limited_sec_document(self):
+        filings = {"filings": {"recent": {
+            "form": ["8-K", "8-K"],
+            "filingDate": ["2026-11-30", "2026-11-23"],
+            "accessionNumber": ["new", "old"],
+            "primaryDocument": ["new.htm", "old.htm"],
+        }}}
+        error = urllib.error.HTTPError("https://www.sec.gov/", 429, "rate limit", {}, io.BytesIO())
+        with (
+            patch.object(market.urllib.request, "urlopen", side_effect=[
+                io.BytesIO(json.dumps(filings).encode()), error,
+                AssertionError("should not open another SEC document after 429"),
+            ]) as opened,
+            self.assertRaises(urllib.error.HTTPError) as raised,
+        ):
+            market.fetch_strategy_btc_sec()
+        error.close()
+        self.assertEqual(raised.exception.code, 429)
+        self.assertEqual(opened.call_count, 2)
+
+
 class GlobalVolumeTests(unittest.TestCase):
     def _payload(self, volume, percent=10.0):
         return {

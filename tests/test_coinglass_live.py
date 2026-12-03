@@ -1,5 +1,7 @@
 import asyncio
+import io
 import unittest
+from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -45,6 +47,16 @@ class Page:
 
 
 class CoinGlassLiveTests(unittest.TestCase):
+    def test_partial_snapshot_logs_failed_section_without_discarding_live_fields(self):
+        snapshot = {"current_price": 80000, "_partial_errors": ["long_short_ratio:ValueError: timeout"]}
+        with (
+            patch.object(market, "fetch_coinglass_live", return_value=snapshot) as live,
+            redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(market.fetch_coinglass_snapshot()["current_price"], 80000)
+        self.assertIn("long_short_ratio:ValueError: timeout", stderr.getvalue())
+        live.assert_called_once()
+
     def collect(self, frames):
         pages = [Page(items) for items in frames]
         pending = iter(pages)

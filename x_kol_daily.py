@@ -1024,6 +1024,8 @@ def fetch_strategy_btc_sec() -> dict[str, Any]:
                 with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
                     page = response.read().decode("utf-8", "replace")
             except (OSError, http.client.HTTPException) as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                    raise
                 filing_incomplete = True
                 print(
                     f"[strategy-btc-sec-document-error] filing={filing['filing_date']} "
@@ -1213,78 +1215,76 @@ def fetch_bitmine_eth() -> dict[str, Any]:
         investor_page = response.read().decode("utf-8", "replace")
     investor_parser = HTMLTextLinkParser()
     investor_parser.feed(investor_page)
-    release_urls = list(dict.fromkeys(
-        urllib.parse.urljoin(BITMINE_INVESTOR_RELATIONS_URL, href)
-        for text, href in investor_parser.links
-        if href and re.search(r"prnewswire\.com/news-releases/bitmine-", href, re.IGNORECASE)
-    ))
-    if not release_urls:
-        raise ValueError("missing BitMine ETH holdings release")
-    records: list[dict[str, Any]] = []
-    for release_url in release_urls[:8]:
-        request = urllib.request.Request(
-            release_url,
-            headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
-                release_page = response.read().decode("utf-8", "replace")
-        except OSError:
-            continue
-        release_parser = HTMLTextLinkParser()
-        release_parser.feed(release_page)
-        text = release_parser.text()
-        holdings_match = re.search(
-            r"crypto holdings are comprised of\s+([\d,.]+)\s*(million\s+)?ETH\b",
-            text,
-            re.IGNORECASE,
-        )
-        change_match = re.search(
-            r"over the past week, we acquired\s+([\d,]+)\s+ETH\b",
-            text,
-            re.IGNORECASE,
-        )
-        supply_match = re.search(r"ETH holdings are\s+([\d.]+)% of the ETH supply", text, re.IGNORECASE)
-        staked_match = re.search(r"total staked ETH stands at\s+([\d,]+)", text, re.IGNORECASE)
-        as_of_match = re.search(
-            r"As of\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})[^.]*crypto holdings are comprised",
-            text,
-        )
-        disclosure_match = re.search(
-            r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+"
-            r"(\d{1,2}),\s+(\d{4})\s+/PRNewswire/",
-            text,
-            re.IGNORECASE,
-        )
-        if not all((holdings_match, change_match, supply_match, staked_match, as_of_match, disclosure_match)):
-            continue
-        try:
-            holdings_value = float(holdings_match.group(1).replace(",", ""))
-            if holdings_match.group(2):
-                holdings_value *= 1e6
-            record = {
-                "record_date": dt.datetime.strptime(
-                    f"{disclosure_match.group(1)} {disclosure_match.group(2)} {disclosure_match.group(3)}",
-                    "%b %d %Y",
-                ).date(),
-                "holdings_as_of": dt.datetime.strptime(as_of_match.group(1), "%B %d, %Y").date(),
-                "holdings": int(holdings_value),
-                "change": int(change_match.group(1).replace(",", "")),
-                "supply_percent": float(supply_match.group(1)),
-                "staked": int(staked_match.group(1).replace(",", "")),
-            }
-        except (TypeError, ValueError):
-            continue
+    releases: list[tuple[dt.date, str]] = []
+    for title, href in investor_parser.links:
+        url = urllib.parse.urljoin(BITMINE_INVESTOR_RELATIONS_URL, href)
+        parsed_url = urllib.parse.urlsplit(url)
         if (
-            record["holdings"] > 0
-            and record["change"] >= 0
-            and 0 < record["supply_percent"] <= 100
-            and 0 < record["staked"] <= record["holdings"]
+            parsed_url.scheme != "https" or parsed_url.netloc != "www.prnewswire.com"
+            or not re.fullmatch(r"/news-releases/bitmine-[a-z0-9-]+\.html", parsed_url.path)
+            or not re.search(r"\bETH holdings\b", title, re.IGNORECASE)
         ):
-            records.append(record)
-    if not records:
+            continue
+        date_match = re.search(r"\b([A-Z][a-z]+ \d{1,2}, \d{4})\s*$", title)
+        if not date_match:
+            raise ValueError("missing date on BitMine ETH holdings announcement")
+        release_date = dt.datetime.strptime(date_match[1], "%B %d, %Y").date()
+        releases.append((release_date, url))
+    if not releases:
+        raise ValueError("missing BitMine ETH holdings release")
+    listed_date, release_url = max(releases, key=lambda release: release[0])
+    request = urllib.request.Request(
+        release_url,
+        headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
+        release_page = response.read().decode("utf-8", "replace")
+    release_parser = HTMLTextLinkParser()
+    release_parser.feed(release_page)
+    text = release_parser.text()
+    holdings_match = re.search(
+        r"crypto holdings are comprised of\s+([\d,.]+)\s*(million\s+)?ETH\b",
+        text,
+        re.IGNORECASE,
+    )
+    change_match = re.search(
+        r"over the past week, we acquired\s+([\d,]+)\s+ETH\b",
+        text,
+        re.IGNORECASE,
+    )
+    supply_match = re.search(r"ETH holdings are\s+([\d.]+)% of the ETH supply", text, re.IGNORECASE)
+    staked_match = re.search(r"total staked ETH stands at\s+([\d,]+)", text, re.IGNORECASE)
+    as_of_match = re.search(
+        r"As of\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})[^.]*crypto holdings are comprised",
+        text,
+    )
+    disclosure_match = re.search(
+        r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+"
+        r"(\d{1,2}),\s+(\d{4})\s+/PRNewswire/",
+        text,
+        re.IGNORECASE,
+    )
+    if not all((holdings_match, change_match, supply_match, staked_match, as_of_match, disclosure_match)):
         raise ValueError("incomplete BitMine ETH holdings release")
-    return max(records, key=lambda item: item["record_date"])
+    holdings_value = float(holdings_match[1].replace(",", ""))
+    if holdings_match[2]:
+        holdings_value *= 1e6
+    record = {
+        "record_date": dt.datetime.strptime(" ".join(disclosure_match.groups()), "%b %d %Y").date(),
+        "holdings_as_of": dt.datetime.strptime(as_of_match[1], "%B %d, %Y").date(),
+        "holdings": int(holdings_value),
+        "change": int(change_match[1].replace(",", "")),
+        "supply_percent": float(supply_match[1]),
+        "staked": int(staked_match[1].replace(",", "")),
+    }
+    if not (
+        record["holdings_as_of"] <= record["record_date"] == listed_date <= cn_now().date()
+        and 0 <= record["change"] <= record["holdings"]
+        and 0 < record["supply_percent"] <= 100
+        and 0 < record["staked"] <= record["holdings"]
+    ):
+        raise ValueError("invalid BitMine ETH holdings release")
+    return record
 
 
 def parse_etf_flow_millions(value: str) -> float | None:
@@ -3695,6 +3695,8 @@ def fetch_coinglass_snapshot() -> dict[str, Any]:
                 f"elapsed={time.monotonic() - started_at:.1f}s",
                 file=sys.stderr,
             )
+            for error in snapshot.get("_partial_errors", []):
+                print(f"[coinglass-partial] {str(error).partition(chr(10))[0][:240]}", file=sys.stderr)
             return snapshot
         except Exception as exc:
             last_error = exc
