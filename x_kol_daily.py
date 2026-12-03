@@ -96,6 +96,8 @@ STRATEGY_PURCHASES_URL = "https://www.strategy.com/purchases"
 STRATEGY_SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK0001050446.json"
 STRATEGY_SEC_ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data/1050446"
 BITMINE_INVESTOR_RELATIONS_URL = "https://www.bitminetech.io/investor-relations"
+BITMINE_SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK0001829311.json"
+BITMINE_SEC_ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data/1829311"
 SEC_USER_AGENT = "x-kol-watch/1.0 (contact@example.com)"
 STABLECOIN_TIMEOUT_SECONDS = 15
 MARKET_HTTP_RETRIES = 2
@@ -1206,17 +1208,17 @@ def load_strategy_btc_cache() -> dict[str, Any]:
     return cached_record or baseline
 
 
-def fetch_bitmine_eth() -> dict[str, Any]:
-    request = urllib.request.Request(
-        BITMINE_INVESTOR_RELATIONS_URL,
-        headers={"Accept": "text/html", "User-Agent": "x-kol-watch"},
-    )
+def read_bitmine_source(url: str, user_agent: str, accept: str = "text/html") -> bytes:
+    request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": user_agent})
     with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
-        investor_page = response.read().decode("utf-8", "replace")
-    investor_parser = HTMLTextLinkParser()
-    investor_parser.feed(investor_page)
+        return response.read()
+
+
+def latest_bitmine_release() -> tuple[dt.date, str]:
+    parser = HTMLTextLinkParser()
+    parser.feed(read_bitmine_source(BITMINE_INVESTOR_RELATIONS_URL, "x-kol-watch").decode("utf-8", "replace"))
     releases: list[tuple[dt.date, str]] = []
-    for title, href in investor_parser.links:
+    for title, href in parser.links:
         url = urllib.parse.urljoin(BITMINE_INVESTOR_RELATIONS_URL, href)
         parsed_url = urllib.parse.urlsplit(url)
         if (
@@ -1228,30 +1230,18 @@ def fetch_bitmine_eth() -> dict[str, Any]:
         date_match = re.search(r"\b([A-Z][a-z]+ \d{1,2}, \d{4})\s*$", title)
         if not date_match:
             raise ValueError("missing date on BitMine ETH holdings announcement")
-        release_date = dt.datetime.strptime(date_match[1], "%B %d, %Y").date()
-        releases.append((release_date, url))
+        releases.append((dt.datetime.strptime(date_match[1], "%B %d, %Y").date(), url))
     if not releases:
         raise ValueError("missing BitMine ETH holdings release")
-    listed_date, release_url = max(releases, key=lambda release: release[0])
-    request = urllib.request.Request(
-        release_url,
-        headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"},
-    )
-    with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
-        release_page = response.read().decode("utf-8", "replace")
+    return max(releases, key=lambda release: release[0])
+
+
+def parse_bitmine_eth_release(release_page: str, listed_date: dt.date) -> dict[str, Any]:
     release_parser = HTMLTextLinkParser()
     release_parser.feed(release_page)
     text = release_parser.text()
-    holdings_match = re.search(
-        r"crypto holdings are comprised of\s+([\d,.]+)\s*(million\s+)?ETH\b",
-        text,
-        re.IGNORECASE,
-    )
-    change_match = re.search(
-        r"over the past week, we acquired\s+([\d,]+)\s+ETH\b",
-        text,
-        re.IGNORECASE,
-    )
+    holdings_match = re.search(r"crypto holdings are comprised of\s+([\d,.]+)\s*(million\s+)?ETH\b", text, re.IGNORECASE)
+    change_match = re.search(r"over the past week, we acquired\s+([\d,]+)\s+ETH\b", text, re.IGNORECASE)
     supply_match = re.search(r"ETH holdings are\s+([\d.]+)% of the ETH supply", text, re.IGNORECASE)
     staked_match = re.search(r"total staked ETH stands at\s+([\d,]+)", text, re.IGNORECASE)
     as_of_match = re.search(
@@ -1285,6 +1275,71 @@ def fetch_bitmine_eth() -> dict[str, Any]:
     ):
         raise ValueError("invalid BitMine ETH holdings release")
     return record
+
+
+def fetch_bitmine_eth_sec(expected_date: dt.date | None) -> dict[str, Any]:
+    payload = json.loads(read_bitmine_source(BITMINE_SEC_SUBMISSIONS_URL, SEC_USER_AGENT, "application/json"))
+    if str(payload.get("cik", "")).lstrip("0") != "1829311":
+        raise ValueError("unexpected BitMine SEC issuer")
+    recent = payload["filings"]["recent"]
+    today = cn_now().date()
+    filings = []
+    for index, (form, items, report_text, filed_text) in enumerate(zip(
+        recent["form"], recent["items"], recent["reportDate"], recent["filingDate"], strict=True,
+    )):
+        if form != "8-K" or "7.01" not in {item.strip() for item in items.split(",")}:
+            continue
+        report_date = dt.date.fromisoformat(report_text)
+        filed_date = dt.date.fromisoformat(filed_text)
+        if report_date <= filed_date <= today and (
+            expected_date is None or report_date == expected_date
+        ):
+            filings.append((report_date, filed_date, index))
+    if not filings:
+        raise ValueError("no matching BitMine SEC 8-K disclosure")
+
+    report_date, _, index = max(filings)
+    try:
+        accession = recent["accessionNumber"][index]
+        document = recent["primaryDocument"][index]
+    except IndexError as exc:
+        raise ValueError("incomplete BitMine SEC filing metadata") from exc
+    if not re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+\.html?", document, re.IGNORECASE
+    ):
+        raise ValueError("invalid BitMine SEC filing path")
+    directory = f"{BITMINE_SEC_ARCHIVES_URL}/{accession.replace('-', '')}/"
+    main = directory + document
+    parser = HTMLTextLinkParser()
+    parser.feed(read_bitmine_source(main, SEC_USER_AGENT).decode("utf-8", "replace"))
+    exhibits = set()
+    for label, href in parser.links:
+        if not re.search(r"\bpress\s+release\b", label, re.IGNORECASE):
+            continue
+        url = urllib.parse.urljoin(main, href)
+        if url.startswith(directory) and re.fullmatch(
+            r"[A-Za-z0-9_.-]+\.html?", url[len(directory):], re.IGNORECASE
+        ) and url != main:
+            exhibits.add(url)
+    if len(exhibits) != 1:
+        raise ValueError("missing or ambiguous BitMine SEC press release")
+    page = read_bitmine_source(exhibits.pop(), SEC_USER_AGENT).decode("utf-8", "replace")
+    record = parse_bitmine_eth_release(page, report_date)
+    return {**record, "source": "SEC"}
+
+
+def fetch_bitmine_eth() -> dict[str, Any]:
+    listed_date = None
+    try:
+        listed_date, release_url = latest_bitmine_release()
+        release_page = read_bitmine_source(release_url, "Mozilla/5.0").decode("utf-8", "replace")
+        return parse_bitmine_eth_release(release_page, listed_date)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        stage = "listing" if listed_date is None else "release"
+        print(f"[bitmine-primary-error] {stage} {type(exc).__name__}: {exc}; trying SEC", file=sys.stderr)
+    return fetch_bitmine_eth_sec(listed_date)
 
 
 def parse_etf_flow_millions(value: str) -> float | None:
@@ -2316,7 +2371,8 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             "BitMine（BMNR）",
             f"ETH持仓 {bitmine_eth['holdings'] / 1e4:.2f}万枚 | "
             f"持仓截至 {holdings_as_of.strftime('%m-%d')}（{record_date}披露） | "
-            f"持仓变化 {bitmine_eth['change'] / 1e4:+.2f}万枚",
+            f"持仓变化 {bitmine_eth['change'] / 1e4:+.2f}万枚"
+            + (" | 来源 SEC" if bitmine_eth.get("source") == "SEC" else ""),
             f"供应占比 {compact_percent(bitmine_eth['supply_percent'])} | "
             f"已质押 {bitmine_eth['staked'] / 1e4:.2f}万枚",
         ])

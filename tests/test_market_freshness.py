@@ -334,6 +334,81 @@ class TreasuryDateTests(unittest.TestCase):
 
 
 class HoldingsSourceTests(unittest.TestCase):
+    bitmine_submissions = "https://data.sec.gov/submissions/CIK0001829311.json"
+    bitmine_primary = "https://www.sec.gov/Archives/edgar/data/1829311/000149315226054588/form8-k.htm"
+    bitmine_filings = {
+        "filingDate": ["2026-12-01", "2026-11-30", "2026-11-23"],
+        "reportDate": ["2026-12-01", "2026-11-30", "2026-11-23"],
+        "accessionNumber": ["0001493152-26-054900", "0001493152-26-054588", "0001493152-26-053668"],
+    }
+    bitmine_release = (
+        "<p>November 30, 2026 /PRNewswire/</p>"
+        "<p>As of November 29, 2026, the Company's crypto holdings are comprised of 6,093,204 ETH. "
+        "ETH holdings are 4.98% of the ETH supply. "
+        "Over the past week, we acquired 7,640 ETH. Total staked ETH stands at 5,227,037.</p>"
+    ).encode()
+
+    def bitmine_submissions_body(self, newest_form):
+        return json.dumps({"cik": "0001829311", "filings": {"recent": {
+            **self.bitmine_filings,
+            "form": [newest_form, "8-K", "8-K"],
+            "items": ["" if newest_form == "4" else "7.01,9.01", "7.01,9.01", "7.01,9.01"],
+            "primaryDocument": ["ownership.xml" if newest_form == "4" else "form8-k.htm", "form8-k.htm", "form8-k.htm"],
+        }}}).encode()
+
+    def test_bitmine_uses_matching_sec_exhibit_when_press_release_is_blocked(self):
+        release_url = "https://www.prnewswire.com/news-releases/bitmine-current-302952312.html"
+        exhibit = self.bitmine_primary.rsplit("/", 1)[0] + "/ex99-1.htm"
+        for valid in (True, False):
+            with self.subTest(valid=valid):
+                def open_url(request, **kwargs):
+                    url = request.full_url
+                    if url == release_url:
+                        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO())
+                    bodies = {
+                        market.BITMINE_INVESTOR_RELATIONS_URL: (
+                            f'<a href="{release_url}">Bitmine ETH Holdings Press Release November 30, 2026</a>'
+                        ).encode(),
+                        self.bitmine_submissions: self.bitmine_submissions_body("8-K"),
+                        self.bitmine_primary: (
+                            b'<a href="https://example.org/ex99-1.htm">Press Release, dated November 30, 2026.</a>'
+                            b'<a href="ex99-1.htm">Press Release, dated November 30, 2026.</a>'
+                        ),
+                        exhibit: self.bitmine_release if valid else self.bitmine_release.replace(
+                            b"November 30, 2026", b"November 29, 2026",
+                        ),
+                    }
+                    return io.BytesIO(bodies[url])
+
+                with patch.object(market.urllib.request, "urlopen", side_effect=open_url) as opened:
+                    if valid:
+                        row = market.fetch_bitmine_eth()
+                        self.assertEqual(row["source"], "SEC")
+                        self.assertEqual((row["record_date"], row["holdings"], row["staked"]), (
+                            dt.date(2026, 11, 30), 6093204, 5227037,
+                        ))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "invalid BitMine"):
+                            market.fetch_bitmine_eth()
+                self.assertEqual(opened.call_count, 5)
+
+    def test_bitmine_does_not_search_older_filings_when_latest_is_unusable(self):
+        def open_url(request, **kwargs):
+            url = request.full_url
+            if url == market.BITMINE_INVESTOR_RELATIONS_URL:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO())
+            return io.BytesIO({
+                self.bitmine_submissions: self.bitmine_submissions_body("4"),
+                self.bitmine_primary: b"<p>No linked press release.</p>",
+            }[url])
+
+        with (
+            patch.object(market.urllib.request, "urlopen", side_effect=open_url) as opened,
+            self.assertRaisesRegex(ValueError, "missing or ambiguous BitMine SEC press release"),
+        ):
+            market.fetch_bitmine_eth()
+        self.assertEqual(opened.call_count, 3)
+
     def test_bitmine_reads_only_newest_dated_holdings_release(self):
         base = "https://www.prnewswire.com/news-releases/"
         newest = base + "bitmine-current-302952312.html?tc=eml_cleartime"
@@ -344,22 +419,19 @@ class HoldingsSourceTests(unittest.TestCase):
             ' Press Release•December 1, 2026</a>'
             f'<a href="{newest}">Bitmine ETH Holdings Press Release•November 30, 2026</a>'
         ).encode()
-        newest_release = (
-            "<p>November 30, 2026 /PRNewswire/</p>"
-            "<p>As of November 29, 2026, the Company's crypto holdings are comprised of 6,093,204 ETH. "
-            "ETH holdings are 4.98% of the ETH supply. "
-            "Over the past week, we acquired 7,640 ETH. Total staked ETH stands at 5,227,037.</p>"
-        ).encode()
-        for release in (newest_release, b"<p>Incomplete latest disclosure</p>"):
-            with self.subTest(complete=release == newest_release):
+        for release in (self.bitmine_release, b"<p>Incomplete latest disclosure</p>"):
+            with self.subTest(complete=release == self.bitmine_release):
                 def open_url(request, **kwargs):
                     if request.full_url == market.BITMINE_INVESTOR_RELATIONS_URL:
                         return io.BytesIO(links)
                     self.assertEqual(request.full_url, newest)
                     return io.BytesIO(release)
 
-                with patch.object(market.urllib.request, "urlopen", side_effect=open_url) as opened:
-                    if release == newest_release:
+                with (
+                    patch.object(market.urllib.request, "urlopen", side_effect=open_url) as opened,
+                    patch.object(market, "fetch_bitmine_eth_sec", side_effect=ValueError("incomplete BitMine SEC release")),
+                ):
+                    if release == self.bitmine_release:
                         row = market.fetch_bitmine_eth()
                         self.assertEqual((row["record_date"], row["holdings"]), (dt.date(2026, 11, 30), 6093204))
                     else:
