@@ -17,7 +17,6 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
@@ -78,10 +77,8 @@ US_TREASURY_DEBT_URL = (
     "?fields=record_date,tot_pub_debt_out_amt&sort=-record_date&format=json"
     "&page%5Bnumber%5D=1&page%5Bsize%5D=2"
 )
-US_TREASURY_YIELD_URL = (
-    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
-    "?data=daily_treasury_yield_curve&field_tdr_date_value={year}"
-)
+US_TREASURY_YIELD_URL = "https://home.treasury.gov/api/rates/current.json"
+US_TREASURY_YIELD_MAX_AGE_DAYS = 7
 BLS_RELEASE_SCHEDULE_URL = "https://www.bls.gov/schedule/{year}/home.htm"
 FOMC_CALENDAR_URL = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 BLS_MACRO_RELEASE_FALLBACKS = {
@@ -478,39 +475,28 @@ def fetch_us_treasury_debt() -> dict[str, Any]:
 
 
 def fetch_us_treasury_yields() -> dict[str, Any]:
-    year = cn_now().year
-    request = urllib.request.Request(
-        US_TREASURY_YIELD_URL.format(year=year),
-        headers={"Accept": "application/xml", "User-Agent": "x-kol-watch"},
-    )
-    with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
-        root = ET.fromstring(response.read())
-    namespaces = {
-        "atom": "http://www.w3.org/2005/Atom",
-        "m": "http://schemas.microsoft.com/ado/2007/08/dataservices/metadata",
-    }
-    records: list[dict[str, Any]] = []
-    for entry in root.findall("atom:entry", namespaces):
-        properties = entry.find("atom:content/m:properties", namespaces)
-        if properties is None:
-            continue
-        values = {element.tag.rsplit("}", 1)[-1]: element.text for element in properties}
-        try:
-            record = {
-                "record_date": dt.datetime.fromisoformat(str(values["NEW_DATE"])).date(),
-                "2y": float(values["BC_2YEAR"]),
-                "5y": float(values["BC_5YEAR"]),
-                "10y": float(values["BC_10YEAR"]),
-                "30y": float(values["BC_30YEAR"]),
-            }
-        except (KeyError, TypeError, ValueError):
-            continue
-        yields = (record["2y"], record["5y"], record["10y"], record["30y"])
-        if all(math.isfinite(value) and 0 <= value <= 100 for value in yields):
-            records.append(record)
-    if not records:
-        raise ValueError("missing US Treasury yield records")
-    return max(records, key=lambda item: item["record_date"])
+    payload = fetch_market_json(US_TREASURY_YIELD_URL)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("render_mode") != "rates"
+        or payload.get("complete") is not True
+        or not isinstance(rates := payload.get("rates"), dict)
+    ):
+        raise ValueError("incomplete US Treasury yield feed")
+    try:
+        record_date = dt.date.fromisoformat(payload["effective_date"])
+        yields = {
+            f"{year}y": float(raw)
+            for year in (2, 5, 10, 30)
+            if type(raw := rates.get(f"{year}_yr")) in (str, int, float)
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("invalid US Treasury yield feed") from exc
+    if not 0 <= (cn_now().date() - record_date).days <= US_TREASURY_YIELD_MAX_AGE_DAYS:
+        raise ValueError("stale or future US Treasury yield date")
+    if len(yields) != 4 or not all(math.isfinite(value) and 0 <= value <= 100 for value in yields.values()):
+        raise ValueError("missing or invalid US Treasury yields")
+    return {"record_date": record_date, **yields}
 
 
 def us_eastern_release_time(release_date: dt.date, hour: int, minute: int) -> dt.datetime:
@@ -1969,7 +1955,7 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         "us_treasury_debt": (fetch_us_treasury_debt, market_errors, "us-treasury-debt"),
         "us_treasury_yields": (
             fetch_us_treasury_yields,
-            (*market_errors, ET.ParseError),
+            market_errors,
             "us-treasury-yield",
         ),
         "supply": (fetch_stablecoin_supply, market_errors, "stablecoin-supply"),
@@ -2145,7 +2131,7 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         futures_text = f"全网 {derivatives_volume['current'] / 1e8:.2f}亿"
         if "delta" in derivatives_volume:
             futures_text += (
-                f" | {signed_yi(derivatives_volume['delta'])}"
+                f" | 较上一日快照 {signed_yi(derivatives_volume['delta'])}"
                 f"（{derivatives_volume['percent']:+.2f}%）"
             )
         market_lines.extend(["市场合约（亿美元）", futures_text])
@@ -6569,9 +6555,27 @@ def scheduled_send_key(args: argparse.Namespace) -> str:
     ])
 
 
+def market_delivery_header(text: str, collected_at: str, sending_at: dt.datetime, *, legacy: bool = False) -> str:
+    header, separator, body = text.partition("\n")
+    header = re.sub(r" \| \d{2}-\d{2} \d{2}:\d{2}$", "", header)
+    time_label = "原任务" if legacy else "采集"
+    return (
+        f"{header} | {time_label} {collected_at or '时间未知'} | "
+        f"发送 {sending_at.strftime('%m-%d %H:%M')}{separator}{body}"
+    )
+
+
 def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> dict[str, int]:
     key = scheduled_send_key(args)
+    market_only = bool(getattr(args, "market_only", False)) and len(reports) == 1
+    collected_at = ""
+    if market_only:
+        header = reports[0].split("\n", 1)[0]
+        match = re.search(r" \| (\d{2}-\d{2} \d{2}:\d{2})$", header)
+        collected_at = match[1] if match else ""
     if not key:
+        if market_only:
+            reports = [market_delivery_header(reports[0], collected_at, cn_now())]
         return telegram_send_reports(reports)
     state = load_json(SENT_STATE, {"version": 2, "sent": {}}, strict=True)
     sent = state.setdefault("sent", {})
@@ -6597,6 +6601,8 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
         "completed": False,
         "stablecoin_summary": stablecoin_summary_from_reports(reports),
     }
+    if market_only and not existing and collected_at:
+        record["market_collected_at"] = collected_at
     if record.get("completed"):
         print(f"scheduled send skipped: already sent key={key}")
         return {"groups": 0, "rows": 0, "skipped": 1}
@@ -6641,7 +6647,17 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
     resumed_chunks = completed_chunks
     for index in range(completed_chunks, total_chunks):
         item = physical[index]
-        telegram_send_chunk(str(item["text"]))
+        text = str(item["text"])
+        if market_only and index == 0:
+            saved_time = str(record.get("market_collected_at") or "")
+            legacy = not bool(saved_time)
+            if legacy:
+                original = parse_cache_timestamp(record.get("created_at"))
+                if original is not None:
+                    saved_time = original.astimezone(CN_TZ).strftime("%m-%d %H:%M")
+            # Format only the first unsent chunk so existing chunk boundaries stay intact.
+            text = market_delivery_header(text, saved_time, cn_now(), legacy=legacy)
+        telegram_send_chunk(text)
         record["completed_chunks"] = index + 1
         if item["group_last"]:
             rows = int(item["rows"])

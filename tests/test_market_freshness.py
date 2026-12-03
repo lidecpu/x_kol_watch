@@ -1,8 +1,11 @@
 import datetime as dt
 import io
 import json
+import tempfile
 import unittest
 import urllib.error
+from argparse import Namespace
+from pathlib import Path
 from unittest.mock import patch
 
 import x_kol_daily as market
@@ -293,24 +296,41 @@ class TreasuryDateTests(unittest.TestCase):
         self.assertEqual(record["record_date"], dt.date(2026, 10, 15))
         self.assertAlmostEqual(record["current"], 40388317675071.91, places=2)
 
-    def test_yields_choose_latest_available_business_day(self):
-        xml = (
-            '<feed xmlns="http://www.w3.org/2005/Atom" '
-            'xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata" '
-            'xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices">'
-            + "".join(
-                '<entry><content><m:properties>'
-                f'<d:NEW_DATE>{date}T00:00:00</d:NEW_DATE>'
-                '<d:BC_2YEAR>4.74</d:BC_2YEAR><d:BC_5YEAR>4.89</d:BC_5YEAR>'
-                '<d:BC_10YEAR>5.09</d:BC_10YEAR><d:BC_30YEAR>5.43</d:BC_30YEAR>'
-                '</m:properties></content></entry>'
-                for date in ("2026-10-16", "2026-10-15")
-            )
-            + '</feed>'
-        )
-        with patch.object(market.urllib.request, "urlopen", return_value=io.BytesIO(xml.encode())):
+    def test_yields_use_effective_date_of_official_homepage_feed(self):
+        payload = {
+            "render_mode": "rates", "complete": True,
+            "effective_date": "2026-12-02", "published_at": "2026-12-02T20:57:52Z",
+            "rates": {"2_yr": "4.86", "5_yr": "4.91", "10_yr": "5.07", "30_yr": "5.42"},
+        }
+        with (
+            patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 4, tzinfo=market.CN_TZ)),
+            patch.object(market.urllib.request, "urlopen",
+                         return_value=io.BytesIO(json.dumps(payload).encode())) as request,
+        ):
             record = market.fetch_us_treasury_yields()
-        self.assertEqual(record["record_date"], dt.date(2026, 10, 16))
+        self.assertEqual(request.call_args.args[0].full_url, "https://home.treasury.gov/api/rates/current.json")
+        self.assertEqual(record, {
+            "record_date": dt.date(2026, 12, 2), "2y": 4.86, "5y": 4.91, "10y": 5.07, "30y": 5.42,
+        })
+
+    def test_yields_reject_stale_incomplete_or_invalid_official_feed(self):
+        payload = {
+            "render_mode": "rates", "complete": True, "effective_date": "2026-12-02",
+            "rates": {"2_yr": "4.86", "5_yr": "4.91", "10_yr": "5.07", "30_yr": "5.42"},
+        }
+        for change in (
+            {"complete": False}, {"effective_date": "2026-11-01"},
+            {"effective_date": "2026-12-05"}, {"rates": {"2_yr": True}},
+            {"rates": payload["rates"] | {"30_yr": "NaN"}},
+        ):
+            with (
+                self.subTest(change=change),
+                patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 4, tzinfo=market.CN_TZ)),
+                patch.object(market, "fetch_market_json", return_value=payload | change),
+                patch.object(market.urllib.request, "urlopen", side_effect=AssertionError("unexpected request")),
+                self.assertRaises(ValueError),
+            ):
+                market.fetch_us_treasury_yields()
 
 
 class GlobalVolumeTests(unittest.TestCase):
@@ -539,6 +559,10 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
         with patch.multiple(market, **replacements):
             return market.fetch_stablecoin_summary()
 
+    def test_derivatives_change_is_labeled_as_a_daily_snapshot_comparison(self):
+        summary = self._summary(self._volume(), previous_derivatives_volume=lambda _: 8e10)
+        self.assertIn("全网 1000.00亿 | 较上一日快照 +200.00亿（+25.00%）", summary)
+
     def _volume(self):
         return {
             **market.global_spot_volume_record(1.2e11, 20, 2.7e12),
@@ -730,6 +754,68 @@ class MarketSeparatorTests(unittest.TestCase):
         self.assertTrue(market.is_telegram_section_separator("━" * 51))
         self.assertTrue(market.is_telegram_section_separator(market.TELEGRAM_SECTION_SEPARATOR))
         self.assertFalse(market.is_telegram_section_separator("市场现货（亿美元）"))
+
+
+class MarketDeliveryDateTests(unittest.TestCase):
+    def test_direct_market_send_labels_collection_and_delivery(self):
+        report = market.build_market_report(24, "加密市场\n总市值 1.92万亿美元", generated_at="12-03 23:31")
+        with (
+            patch.object(market, "scheduled_send_key", return_value=""),
+            patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 3, 23, 32, tzinfo=market.CN_TZ)),
+            patch.object(market, "telegram_send") as send,
+        ):
+            result = market.telegram_send_reports_once([report], Namespace(market_only=True))
+        self.assertEqual(result, {"groups": 1, "rows": 0})
+        self.assertEqual(
+            send.call_args.args[0].splitlines()[0],
+            "市场全景 24H | 采集 12-03 23:31 | 发送 12-03 23:32",
+        )
+
+    def test_resend_labels_saved_snapshot_and_current_delivery_separately(self):
+        args = Namespace(market_only=True, send_once_key="market-retry")
+        original = market.build_market_report(24, "加密市场\n总市值 1.92万亿美元", generated_at="12-03 23:31")
+        fresh = market.build_market_report(24, "加密市场\n总市值 1.95万亿美元", generated_at="12-04 00:00")
+        with tempfile.TemporaryDirectory() as directory, patch.object(market, "SENT_STATE", Path(directory) / "sent.json"):
+            with (
+                patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 3, 23, 32, tzinfo=market.CN_TZ)),
+                patch.object(market, "telegram_send_chunk", side_effect=RuntimeError("connection refused")),
+                self.assertRaisesRegex(RuntimeError, "connection refused"),
+            ):
+                market.telegram_send_reports_once([original], args)
+            with (
+                patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 4, 0, 3, tzinfo=market.CN_TZ)),
+                patch.object(market, "telegram_send_chunk") as send,
+            ):
+                result = market.telegram_send_reports_once([fresh], args)
+                skipped = market.telegram_send_reports_once([fresh], args)
+            self.assertEqual(result["groups"], 1)
+            self.assertEqual(skipped["skipped"], 1)
+            send.assert_called_once()
+            text = send.call_args.args[0]
+            self.assertEqual(text.splitlines()[0], "市场全景 24H | 采集 12-03 23:31 | 发送 12-04 00:03")
+            self.assertIn("总市值 1.92万亿美元", text)
+            self.assertNotIn("总市值 1.95万亿美元", text)
+
+    def test_resend_of_legacy_record_uses_saved_creation_time(self):
+        args = Namespace(market_only=True, send_once_key="legacy")
+        current = market.build_market_report(24, "加密市场\n总市值 1.95万亿美元", generated_at="12-04 00:00")
+        stored = market.build_market_report(24, "加密市场\n总市值 1.92万亿美元", generated_at="12-03 23:31")
+        record = {
+            "created_at": "2026-12-03T23:31:29+08:00",
+            "fingerprint": market.telegram_reports_fingerprint([stored]),
+            "total_groups": 1, "total_chunks": 1,
+            "completed_groups": 0, "completed_chunks": 0,
+            "stablecoin_summary": "加密市场\n总市值 1.92万亿美元",
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(market, "SENT_STATE", Path(directory) / "sent.json"),
+            patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 4, 0, 3, tzinfo=market.CN_TZ)),
+            patch.object(market, "telegram_send_chunk") as send,
+        ):
+            market.save_json(market.SENT_STATE, {"sent": {"legacy": record}})
+            market.telegram_send_reports_once([current], args)
+        self.assertIn("原任务 12-03 23:31 | 发送 12-04 00:03", send.call_args.args[0])
 
 
 class ChainDateTests(unittest.TestCase):
