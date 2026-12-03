@@ -1,9 +1,6 @@
 import io
-import json
-import tempfile
 import unittest
 from contextlib import redirect_stderr
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import x_kol_daily as kol
@@ -19,33 +16,6 @@ def challenged_response(page, status=403):
 
 
 class ChallengeNavigationTests(unittest.TestCase):
-    def test_home_challenge_artifact_keeps_ray_id_only(self):
-        page = MagicMock()
-        response = challenged_response(page)
-        response.headers = {
-            "cf-mitigated": "challenge", "cf-ray": "8a1234567890abcd-SJC",
-            "set-cookie": "private-test-cookie",
-        }
-        page.goto.return_value = response
-        diagnostics = {}
-        with self.assertRaisesRegex(RuntimeError, kol.X_VERIFICATION_REQUIRED_ERROR):
-            kol.navigate_x_page(page, "https://x.com/home", diagnostics, "home")
-        stop = kol.XScanInterrupted(
-            kol.X_VERIFICATION_REQUIRED_ERROR, [], phase="home", diagnostics=diagnostics,
-        )
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(kol, "STATE_DIR", Path(directory)),
-            redirect_stderr(io.StringIO()),
-        ):
-            path = kol.save_interrupted_x_scan(stop, [{"handle": "@example"}], 24)
-            text = path.read_text(encoding="utf-8")
-        health = json.loads(text)["stop"]["page_health"]
-        self.assertEqual(health.get("cf_ray"), "8a1234567890abcd-SJC")
-        self.assertEqual(health["http_status"], 403)
-        self.assertNotIn("private-test-cookie", text)
-        page.reload.assert_not_called()
-
     def test_challenge_header_stops_before_dom_or_waits(self):
         page = MagicMock()
         page.goto.return_value = challenged_response(page)

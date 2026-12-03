@@ -3234,10 +3234,6 @@ def recovery_wait_for_timeout(
         raise RecoveryBudgetExceeded("X recovery budget exhausted")
 
 
-def valid_cf_ray(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{16}(?:-[A-Z]{3})?", value) is not None
-
-
 def navigate_x_page(
     page: Any,
     url: str | None,
@@ -3247,17 +3243,14 @@ def navigate_x_page(
 ) -> None:
     """Detect document challenges even when navigation itself raises."""
     challenge_status: int | None = None
-    challenge_ray = None
     rate_limited = False
 
     def observe_response(response: Any) -> None:
-        nonlocal challenge_status, challenge_ray, rate_limited
+        nonlocal challenge_status, rate_limited
         if response.request.resource_type != "document" or response.frame != page.main_frame:
             return
         if response.header_value("cf-mitigated") == "challenge":
             challenge_status = response.status
-            if diagnostics is not None:
-                challenge_ray = response.headers.get("cf-ray")
         if response.status == 429:
             rate_limited = True
 
@@ -3286,8 +3279,6 @@ def navigate_x_page(
                 "challenge_source": "response_header",
                 "http_status": challenge_status,
             }
-            if valid_cf_ray(challenge_ray):
-                diagnostics["page_health"]["cf_ray"] = challenge_ray
         raise RuntimeError(X_VERIFICATION_REQUIRED_ERROR) from None
     if rate_limited:
         if diagnostics is not None:
@@ -4854,13 +4845,10 @@ def save_interrupted_x_scan(
 
     def safe_health(diagnostics: dict[str, Any]) -> dict[str, Any]:
         health = diagnostics.get("page_health", {})
-        sanitized = {
+        return {
             key: health[key] for key in health_fields
             if key in health and isinstance(health[key], (str, bool, int))
         }
-        if valid_cf_ray(ray := health.get("cf_ray")):
-            sanitized["cf_ray"] = ray
-        return sanitized
 
     health = safe_health(interruption.diagnostics)
     reason = {
