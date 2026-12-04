@@ -86,6 +86,11 @@ BLS_MACRO_RELEASE_FALLBACKS = {
         "非农": ((9, 4, 8, 30), (10, 2, 8, 30), (11, 6, 8, 30), (12, 4, 8, 30)),
         "CPI": ((9, 11, 8, 30), (10, 14, 8, 30), (11, 10, 8, 30), (12, 10, 8, 30)),
     },
+    # BLS January 2027 release calendar. Times are U.S. Eastern.
+    2027: {
+        "非农": ((1, 8, 8, 30),),
+        "CPI": ((1, 13, 8, 30),),
+    },
 }
 US_MACRO_CALENDAR_LABELS = frozenset({"非农", "CPI", "美联储决议"})
 US_MACRO_CALENDAR_DISPLAY_LABELS = {"非农": "非农/失业率"}
@@ -581,9 +586,9 @@ def bls_macro_schedule_fallback(now: dt.datetime) -> dict[str, dt.datetime]:
                 us_eastern_release_time(dt.date(year, month, day), hour, minute)
                 for month, day, hour, minute in entries
             ]
-            future = [release_at for release_at in candidates if release_at >= now]
-            if future:
-                upcoming[label] = min(future)
+            next_release = min((release_at for release_at in candidates if release_at >= now), default=None)
+            if next_release is not None and (label not in upcoming or next_release < upcoming[label]):
+                upcoming[label] = next_release
     return upcoming
 
 

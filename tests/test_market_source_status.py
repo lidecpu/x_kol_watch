@@ -186,8 +186,25 @@ class MacroSourceStatusTests(StoredStateTests):
         self.assertEqual(calendar["_status"]["非农"]["kind"], "unverified")
         self.assertNotIn("captured_at", self.state["events"]["非农"])
 
+    def test_published_bls_schedule_rolls_over_without_skipping_december_cpi(self):
+        self.now = dt.datetime(2026, 12, 4, 23, 31, tzinfo=market.CN_TZ)
+        with (
+            patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()),
+            patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page),
+        ):
+            calendar = market.fetch_us_macro_calendar()
+        self.assertEqual(calendar["非农"], dt.datetime(2027, 1, 8, 21, 30, tzinfo=market.CN_TZ))
+        self.assertEqual(calendar["CPI"], dt.datetime(2026, 12, 10, 21, 30, tzinfo=market.CN_TZ))
+        self.assertEqual(calendar["_status"]["非农"]["kind"], "fallback")
+        self.assertIn("非农/失业率 01-08 21:30", market.us_macro_calendar_lines(calendar))
+        self.assertNotIn("captured_at", self.state["events"]["非农"])
+
+    def test_january_cpi_is_available_after_december_release(self):
+        calendar = market.bls_macro_schedule_fallback(dt.datetime(2026, 12, 11, tzinfo=market.CN_TZ))
+        self.assertEqual(calendar["CPI"], dt.datetime(2027, 1, 13, 21, 30, tzinfo=market.CN_TZ))
+
     def test_no_fallback_or_history_is_displayed_as_unavailable(self):
-        self.now = dt.datetime(2027, 1, 2, 12, 0, tzinfo=market.CN_TZ)
+        self.now = dt.datetime(2027, 1, 14, 12, 0, tzinfo=market.CN_TZ)
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
                 patch.object(market, "fetch_us_macro_page", side_effect=TimeoutError()):
             calendar = market.fetch_us_macro_calendar()
