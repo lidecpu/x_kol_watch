@@ -2208,12 +2208,6 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         ])
     if hyperliquid_liquidation:
         liquidation_heading = "Hyperliquid清算价（BTC）"
-        captured_at = parse_cache_timestamp(hyperliquid_liquidation.get("_captured_at"))
-        if captured_at is not None:
-            liquidation_heading = (
-                "Hyperliquid清算价（BTC，截至 "
-                f"{captured_at.strftime('%m-%d %H:%M')}）"
-            )
         long_lines = [
             f"多头 {liquidation_level_text(level)}"
             for level in hyperliquid_liquidation.get("long_levels", [])
@@ -2225,6 +2219,12 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             if isinstance(level, dict)
         ]
         if long_lines and short_lines:
+            captured_at = parse_cache_timestamp(hyperliquid_liquidation.get("_captured_at"))
+            if captured_at is not None:
+                liquidation_heading = (
+                    "Hyperliquid清算价（BTC，本次观测 "
+                    f"{captured_at.strftime('%m-%d %H:%M')}）"
+                )
             liquidation_lines = [
                 liquidation_heading,
                 f"现价 {compact_usd_price(float(hyperliquid_liquidation['current_price']))}",

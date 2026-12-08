@@ -795,11 +795,12 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
             fetch_coinglass_snapshot=lambda: snapshot,
         )
         self.assertIn("持仓人数多空比（1天）暂不可用", summary)
+        self.assertIn("Hyperliquid清算价（BTC，本次观测 11-02 12:00）", summary)
 
     def test_live_liquidation_heading_keeps_section_separator(self):
         lines = market.market_summary_with_separators([
             "加密市场", "总市值 2.50万亿美元",
-            "Hyperliquid清算价（BTC，截至 11-08 03:50）", "现价 $80,000",
+            "Hyperliquid清算价（BTC，本次观测 11-08 03:50）", "现价 $80,000",
         ])
         self.assertEqual(lines[2], market.TELEGRAM_SECTION_SEPARATOR)
 
@@ -813,6 +814,8 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
                 "_captured_at": "2026-11-08T03:50:00+08:00",
             },
         )
+        self.assertIn("Hyperliquid清算价（BTC）\n清算价 暂不可用", summary)
+        self.assertNotIn("11-08 03:50", summary)
         self.assertIn("多单 71,507", summary)
         self.assertIn("空单 24,211", summary)
         self.assertIn("多空比 2.95", summary)
