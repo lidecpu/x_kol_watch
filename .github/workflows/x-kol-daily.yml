@@ -59,7 +59,7 @@ jobs:
       - name: Check public timelines
         env:
           MAX_KOLS: ${{ inputs.max_kols || '0' }}
-        run: python -B -u x_kol_daily.py --public-kol --no-translate --no-send --max-kols "$MAX_KOLS"
+        run: python -B -u x_kol_daily.py --public-kol --public-retry --no-translate --no-send --max-kols "$MAX_KOLS"
 
   scan:
     if: ${{ github.ref == 'refs/heads/main' && !inputs.public_kol_preview }}

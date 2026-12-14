@@ -78,6 +78,65 @@ class PublicKolTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, expected)
             self.assertEqual(len(rows), 4)
 
+    def test_retry_preserves_progress_and_only_rechecks_failed_public_profiles(self):
+        profile = {"code": 200, "user": {"id": "123", "screen_name": "Bob", "protected": False}}
+        original = post(10, "Bob") | {"author": {"screen_name": "Bob", "id": "123"}}
+        older = post(20, "Bob") | {"author": {"screen_name": "Bob", "id": "123"}}
+        with patch.object(kol, "fetch_public_page", side_effect=[
+            page(post()), page(original, cursor="second"), error(404), page(older),
+        ]) as fetch, patch.object(kol, "fetch_public_profile", return_value=profile) as lookup, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(KOLS[:2], NOW, 24, 0, retry=True)
+        lookup.assert_called_once_with("@Bob")
+        self.assertEqual([c.args for c in fetch.call_args_list], [
+            ("@Alice", ""), ("@Bob", ""), ("@Bob", "second"), ("@id:123", "second"),
+        ])
+        self.assertEqual(rows[1]["status"], "ok")
+        self.assertEqual(len(rows[1]["tweets"]), 2)
+        self.assertTrue(all(t["url"].startswith("https://x.com/Bob/status/") for t in rows[1]["tweets"]))
+
+    def test_retry_rejects_protected_or_wrong_user_and_never_fakes_success(self):
+        base = {"id": "123", "screen_name": "Alice", "protected": False}
+        for profile, reason in ((base | {"protected": True}, "protected"),
+                                (base | {"screen_name": "Other"}, "profile_mismatch"),
+                                (base | {"statuses": 0}, "no_public_posts")):
+            with self.subTest(reason=reason), patch.object(kol, "fetch_public_page", side_effect=error(404)) as fetch, \
+                    patch.object(kol, "fetch_public_profile", return_value={"code": 200, "user": profile}), \
+                    patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+                rows = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, retry=True)
+                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(rows[0]["error"], reason)
+
+    def test_auto_retry_never_restarts_after_restriction_or_service_outage(self):
+        for codes in ([404, 403], [401], [429], [500, 500, 500]):
+            with self.subTest(codes=codes), patch.object(kol, "fetch_public_page", side_effect=map(error, codes)), \
+                    patch.object(kol, "fetch_public_profile", side_effect=AssertionError), \
+                    patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+                rows = kol.scan_public_kols(KOLS, NOW, 24, 0, retry=True)
+                self.assertEqual(rows[-1]["status"], "unvisited")
+
+    def test_retry_is_bounded_and_checks_author_id(self):
+        profile = {"code": 200, "user": {"id": "123", "screen_name": "Alice", "protected": False}}
+        wrong = post() | {"author": {"screen_name": "Alice", "id": "456"}}
+        for answer in (page(wrong), error(404)):
+            with patch.object(kol, "fetch_public_page", side_effect=[error(404), answer]) as fetch, \
+                    patch.object(kol, "fetch_public_profile", return_value=profile), \
+                    patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+                rows = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, retry=True)
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual(rows[0]["status"], "error")
+                self.assertFalse(rows[0]["tweets"])
+
+    def test_profile_restriction_stops_remaining_rechecks(self):
+        for code in (401, 403, 429):
+            with self.subTest(code=code), patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), \
+                    patch.object(kol, "fetch_public_page", side_effect=[error(404), error(404)]) as fetch, \
+                    patch.object(kol, "fetch_public_profile", side_effect=error(code)) as lookup:
+                results = kol.scan_public_kols(KOLS[:2], NOW, 24, 0, retry=True)
+                lookup.assert_called_once_with("@Alice")
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual([r["error"] for r in results], [f"http_{code}", "http_404"])
+
     def test_page_budget_is_not_mistaken_for_complete_history(self):
         rows, fetch = self.scan([page(post(i), cursor=str(i)) for i in (10, 20, 30, 40, 50)])
         self.assertEqual(fetch.call_count, 5)

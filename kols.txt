@@ -20,7 +20,7 @@ Bitcoin 女博士 | @DoctorMbitcoin | BTC 教育
 BITWU.ETH | @Bitwux | 链上分析
 Arkham | @arkham | 链上数据
 秦爸 | @qinbafrank | 加密 KOL
-a16zcrypto | @a16zcrypto | 加密基金
+# a16zcrypto | @a16zcrypto | 加密基金
 比特进 | @roger73005305 | 加密 KOL
 OKX 中文 | @okxchinese | OKX
 DiscoverCrypto | @DiscoverCrypto | 加密媒体
@@ -33,7 +33,7 @@ Sam Altman | @sama | OpenAI
 Ai 姨 | @ai_9684xtpa | 加密 KOL
 Cos | @evilcos | 安全研究
 Lookonchain | @lookonchain | 链上监测
-Spot On Chain | @spotonchain | 链上监控
+# Spot On Chain | @spotonchain | 链上监控
 Hyperbot | @Hyperbotai | 聪明钱工具
 Killa | @KillaXBT | 交易员
 Ethereum Foundation | @ethereumfndn | ETH

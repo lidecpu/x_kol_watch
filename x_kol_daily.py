@@ -6785,17 +6785,32 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
     }
 
 
-def fetch_public_page(handle: str, cursor: str) -> dict[str, Any]:
-    params = {"with_replies": "1"}
-    if cursor:
-        params["cursor"] = cursor
-    url = f"https://api.fxtwitter.com/2/profile/{handle[1:]}/statuses?" + urllib.parse.urlencode(params)
+def fetch_public_json(url: str) -> dict[str, Any]:
     request = urllib.request.Request(url, headers={
         "Accept": "application/json",
         "User-Agent": "x-kol-watch/1.0 (+https://github.com/lidecpu/x_kol_watch)",
     })
     with urllib.request.urlopen(request, timeout=12) as response:
-        return json.load(response)
+        data = json.load(response)
+    if not isinstance(data, dict):
+        raise ValueError("invalid public response")
+    code = data.get("code")
+    if isinstance(code, int) and code >= 400:
+        raise urllib.error.HTTPError(url, code, "FxEmbed", {}, None)
+    return data
+
+
+def fetch_public_profile(handle: str) -> dict[str, Any]:
+    return fetch_public_json(f"https://api.fxtwitter.com/2/profile/{handle[1:]}")
+
+
+def fetch_public_page(handle: str, cursor: str) -> dict[str, Any]:
+    params = {"with_replies": "1"}
+    if cursor:
+        params["cursor"] = cursor
+    return fetch_public_json(
+        f"https://api.fxtwitter.com/2/profile/{handle[1:]}/statuses?" + urllib.parse.urlencode(params)
+    )
 
 
 def public_post(row: Any, handle: str, now: dt.datetime) -> dict[str, Any] | None:
@@ -6827,16 +6842,40 @@ def scan_public_kols(
     kols: list[dict[str, str]], now: dt.datetime, hours: int, limit: int,
     *, previous: list[dict[str, Any]] | None = None,
     checkpoint: Callable[[list[dict[str, Any]]], None] | None = None,
+    retry: bool = False,
 ) -> list[dict[str, Any]]:
-    cutoff = (now.timestamp() - hours * 3600) * 1000
     saved = {r["handle"]: r for r in previous or []}
     results = [
         saved.get(k["handle"], dict(name=k["name"], handle=k["handle"], status="unvisited", tweets=[]))
         for k in kols
     ]
+    stopped = public_scan_pass(results, now, hours, limit, checkpoint, retrying=False)
+    if retry and not stopped:
+        eligible = [r for r in results if r.get("error") in PUBLIC_RETRY_ERRORS]
+        if eligible:
+            print(f"[public-retry] pending={len(eligible)}", file=sys.stderr, flush=True)
+            time.sleep(30)
+            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True)
+            recovered = sum(r["status"] == "ok" for r in eligible)
+            print(f"[public-retry] recovered={recovered}/{len(eligible)}", file=sys.stderr, flush=True)
+    return results
+
+
+PUBLIC_RETRY_ERRORS = {
+    "http_404", "http_500", "http_502", "http_503", "http_504", "page_limit",
+    "TimeoutError", "URLError", "ConnectionResetError", "IncompleteRead", "RemoteDisconnected",
+}
+
+
+def public_scan_pass(
+    results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
+    checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool,
+) -> bool:
+    """Return True if access restrictions or a service outage halted the pass."""
+    cutoff = (now.timestamp() - hours * 3600) * 1000
     failures = 0
     for index, result in enumerate(results, 1):
-        if result["status"] == "ok":
+        if result["status"] == "ok" or (retrying and result.get("error") not in PUBLIC_RETRY_ERRORS):
             continue
         handle = result["handle"]
         cursor = result.pop("next_page", "")
@@ -6846,11 +6885,32 @@ def scan_public_kols(
         invalid = False
         stop = False
         error = ""
+        stage = "timeline"
+        user_id = None
+        page_number = 0
         try:
+            if retrying and result.get("error") in ("http_404", "http_500"):
+                stage = "profile"
+                time.sleep(1)
+                profile = fetch_public_profile(handle)
+                user = profile.get("user")
+                if (profile.get("code") != 200 or not isinstance(user, dict)
+                        or str(user.get("screen_name")).lower() != handle[1:].lower()
+                        or not re.fullmatch(r"[1-9]\d{0,19}", str(user.get("id")))):
+                    error = "profile_mismatch"
+                elif user.get("protected") is not False:
+                    error = "protected" if user.get("protected") else "visibility_unknown"
+                elif user.get("statuses") == 0:
+                    error = "no_public_posts"
+                else:
+                    user_id = str(user["id"])
+                    stage = "timeline_by_id"
             for page_number in range(5):
-                if index > 1 or page_number:
+                if error:
+                    break
+                if index > 1 or page_number or user_id:
                     time.sleep(1)
-                data = fetch_public_page(handle, cursor)
+                data = fetch_public_page(f"@id:{user_id}" if user_id else handle, cursor)
                 code = data.get("code") if isinstance(data, dict) else None
                 if isinstance(code, int) and code >= 400:
                     raise urllib.error.HTTPError("", code, "FxEmbed", {}, None)
@@ -6869,6 +6929,9 @@ def scan_public_kols(
                         invalid = True
                         continue
                     if str(author["screen_name"]).lower() != handle[1:].lower():
+                        continue
+                    if user_id and str(author.get("id")) != user_id:
+                        invalid = True
                         continue
                     stamp = row.get("created_timestamp")
                     if isinstance(stamp, (float, int)) and stamp > now.timestamp():
@@ -6922,7 +6985,7 @@ def scan_public_kols(
             key=lambda p: p["created_at_ms"], reverse=True,
         )
         result["tweets"] = recent[:limit] if limit else recent
-        if error == "page_limit" and not invalid:
+        if cursor and error in PUBLIC_RETRY_ERRORS and not invalid:
             result["next_page"] = cursor
         result.pop("error", None)
         if error or invalid or not verified:
@@ -6931,11 +6994,13 @@ def scan_public_kols(
             result["status"] = "ok"
         if checkpoint:
             checkpoint(results)
-        print(f"[public-kol {index}/{len(kols)}] {handle} "
-              f"{result.get('error', 'ok')} posts={len(result['tweets'])}", file=sys.stderr, flush=True)
+        label = "public-recheck" if retrying else "public-kol"
+        print(f"[{label} {index}/{len(results)}] {handle} "
+              f"{result.get('error', 'ok')} posts={len(result['tweets'])} stage={stage} page={page_number + 1}",
+              file=sys.stderr, flush=True)
         if stop or failures >= 3:
-            break
-    return results
+            return True
+    return False
 
 
 def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int) -> list[str]:
@@ -7027,7 +7092,8 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         })
 
     print(f"[public-kol] run={run_id} as_of={now.isoformat()}", file=sys.stderr, flush=True)
-    results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous, checkpoint=checkpoint)
+    results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous,
+                               checkpoint=checkpoint, retry=args.public_retry)
     errors = {r["handle"]: r["error"] for r in results if r["status"] == "error"}
     pending = [r["handle"] for r in results if r["status"] == "unvisited"]
     inactive = [r["handle"] for r in results if r["status"] == "ok" and not r["tweets"]]
@@ -7105,6 +7171,7 @@ def main() -> int:
     ap.add_argument("--no-send", action="store_true", help="do not send Telegram after a live scan")
     ap.add_argument("--market-only", action="store_true", help="build only the market overview; never scan KOLs")
     ap.add_argument("--public-kol", action="store_true", help="local FxEmbed public timeline preview, never send")
+    ap.add_argument("--public-retry", action="store_true", help="one delayed pass for incomplete public timelines")
     ap.add_argument("--resume-public", help="public preview run ID; retry only incomplete or unvisited accounts")
     ap.add_argument("--send-once-key", default="", help="explicit idempotency key for Telegram sending")
     ap.add_argument("--no-translate", action="store_true")
@@ -7127,6 +7194,8 @@ def main() -> int:
     ap.add_argument("--telegram-preview", action="store_true", help="print Telegram compact format")
     ap.add_argument("--dry-run", action="store_true", help="parse config only")
     args = ap.parse_args()
+    if args.public_retry and not args.public_kol:
+        ap.error("--public-retry requires --public-kol")
     if args.limit is None:
         args.limit = 0 if args.public_kol else 8
     if args.resume_public is not None and (
