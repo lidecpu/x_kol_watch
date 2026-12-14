@@ -45,7 +45,7 @@ Secret 只填值本身，不要填 `KEY=value` 整行，也不要把 bot 名称�
 
 在 `X KOL Daily` 中只勾选 `public_kol_preview`，`max_kols=0` 表示检查 `kols.txt` 全部账号。该任务独立运行，不使用 X 登录凭据、浏览器或正式缓存，不翻译、不发 Telegram、不上传正文和断点文件。日志包含每个账号的状态和最终统计。原 `scan_kol` 仍为浏览器模式。
 
-本地运行 `python -B x_kol_daily.py --public-kol --no-send --translate-limit 0` 可生成预览。添加 `--telegram-mode focus` 时每人精选至多 3 条，`--no-translate` 禁用翻译。默认查询开始前 24 小时，每人每轮最多 5 页。核对作者与发帖时间，排除回复、转推；未看到近期原创不代表账号未发帖。部分失败或未完成时退出码为 2，遇到 401、403、429 立即停止。
+本地运行 `python -B x_kol_daily.py --public-kol --no-send --translate-limit 0` 可生成预览。添加 `--telegram-mode focus` 时每人精选至多 3 条，`--no-translate` 禁用翻译。默认查询开始前 24 小时，每人首轮最多 5 页，启用补扫时两轮合计最多 12 个有效页面。本人回复的时间仅用于判断是否翻过查询窗口，回复不进入报告。核对作者与发帖时间，排除回复、转推；未看到近期原创不代表账号未发帖。部分失败或未完成时退出码为 2，遇到 401、403、429 立即停止。
 
 本地报告位于 `reports/public-kol-*.md`。进度保存在 `state/<run_id>.json`，不应上传。使用相同名单与参数，加 `--resume-public <run_id>` 可手动补查未完成账号，仍以原开始时间为准。
 

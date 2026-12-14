@@ -149,6 +149,33 @@ class PublicKolTests(unittest.TestCase):
         self.assertEqual(len(resumed[0]["tweets"]), 6)
         self.assertNotIn("next_page", resumed[0])
 
+    def test_verified_reply_times_mark_boundary_but_do_not_enter_report(self):
+        replies = [post(i, replying_to={"id": "99"}) for i in (90000, 90010, 90020)]
+        rows, fetch = self.scan([page(post(10), *replies, cursor="more")])
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual([kol.tweet_id(t) for t in rows[0]["tweets"]], [post(10)["id"]])
+
+    def test_wrong_author_or_invalid_reply_dates_cannot_end_pagination(self):
+        replies = [post(90000, replying_to={"id": "99"}), post(90010, replying_to={"id": "99"}),
+                   post(90020, "Other", replying_to={"id": "99"}),
+                   post(90030, replying_to={"id": "99"}, created_timestamp=0)]
+        rows, fetch = self.scan([page(post(10), *replies, cursor="more"), page(post(20))])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(rows[0]["tweets"]), 2)
+
+    def test_first_page_404_does_not_consume_five_pages_of_budget(self):
+        profile = {"code": 200, "user": {"id": "123", "screen_name": "Alice", "protected": False}}
+        pages = [page(post(i) | {"author": {"screen_name": "Alice", "id": "123"}},
+                      cursor=str(i) if i < 6 else None) for i in range(1, 7)]
+        with patch.object(kol, "fetch_public_page", side_effect=[error(404), *pages]) as fetch, \
+                patch.object(kol, "fetch_public_profile", return_value=profile), \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, retry=True)
+        self.assertEqual(fetch.call_count, 7)
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(len(rows[0]["tweets"]), 6)
+
     def test_two_old_posts_cannot_hide_next_page_and_no_default_eight_post_cap(self):
         rows, fetch = self.scan([page(post(90000), post(100000), cursor="next"),
                                  page(*(post(i) for i in range(1, 13)))])

@@ -6813,13 +6813,15 @@ def fetch_public_page(handle: str, cursor: str) -> dict[str, Any]:
     )
 
 
-def public_post(row: Any, handle: str, now: dt.datetime) -> dict[str, Any] | None:
+def public_post(
+    row: Any, handle: str, now: dt.datetime, *, include_replies: bool = False,
+) -> dict[str, Any] | None:
     if not isinstance(row, dict) or row.get("type") != "status":
         return None
     author = row.get("author")
     if not isinstance(author, dict) or str(author.get("screen_name")).lower() != handle[1:].lower():
         return None
-    if row.get("replying_to") or row.get("reposted_by"):
+    if row.get("reposted_by") or (row.get("replying_to") and not include_replies):
         return None
     text = row.get("text")
     stamp = row.get("created_timestamp")
@@ -6881,7 +6883,7 @@ def public_scan_pass(
         cursor = result.pop("next_page", "")
         cursors = {cursor} if cursor else set()
         posts = {tweet_id(p): p for p in result["tweets"]}
-        verified = False
+        verified = bool(cursor and posts)
         invalid = False
         stop = False
         error = ""
@@ -6905,7 +6907,11 @@ def public_scan_pass(
                 else:
                     user_id = str(user["id"])
                     stage = "timeline_by_id"
-            for page_number in range(5):
+            # A failed first request should not consume an entire pass of page capacity.
+            page_budget = 12 - result.get("pages_read", 0) if retrying else 5
+            if not retrying:
+                result["pages_read"] = 0
+            for page_number in range(page_budget):
                 if error:
                     break
                 if index > 1 or page_number or user_id:
@@ -6916,13 +6922,14 @@ def public_scan_pass(
                     raise urllib.error.HTTPError("", code, "FxEmbed", {}, None)
                 if code != 200 or not isinstance(data.get("results"), list):
                     raise ValueError("invalid timeline")
+                result["pages_read"] += 1
                 failures = 0
                 page_times = []
                 for row in data["results"]:
                     if not isinstance(row, dict) or row.get("type") != "status":
                         invalid = True
                         continue
-                    if row.get("replying_to") or row.get("reposted_by"):
+                    if row.get("reposted_by"):
                         continue
                     author = row.get("author")
                     if not isinstance(author, dict) or not author.get("screen_name"):
@@ -6940,14 +6947,17 @@ def public_scan_pass(
                             continue
                         invalid = True
                         continue
-                    post = public_post(row, handle, now)
+                    # Replies help locate the window boundary, never include them as originals.
+                    post = public_post(row, handle, now, include_replies=True)
                     if post:
+                        page_times.append(post["created_at_ms"])
+                        if row.get("replying_to"):
+                            continue
                         verified = True
                         key = tweet_id(post)
                         if key not in posts or posts[key]["text"] != post["text"]:
                             posts[key] = post
-                        page_times.append(post["created_at_ms"])
-                    elif row.get("text"):
+                    elif row.get("text") and not row.get("replying_to"):
                         invalid = True
                 paging = data.get("cursor")
                 if not isinstance(paging, dict) or "bottom" not in paging:
