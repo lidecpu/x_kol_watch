@@ -124,8 +124,6 @@ MARKET_SNAPSHOT_RETENTION_DAYS = 8
 ETH_STAKING_UNCHANGED_WARNING_SECONDS = 3 * 24 * 60 * 60
 COINGLASS_PAGE_WAIT_SECONDS = 20
 COINGLASS_LIVE_RETRIES = 1
-COINGLASS_LIQUIDATION_LEVEL_LIMIT = 2
-COINGLASS_LIQUIDATION_DISTANCE_LIMIT_PERCENT = 10.0
 SPOT_ETF_FLOW_DISPLAY_DAYS = 3
 SPOT_ETF_FLOW_SUMMARY_DAYS = 5
 MIN_SCROLL_ROUNDS = 3
@@ -1841,11 +1839,9 @@ def compact_usd_price(value: float) -> str:
 
 
 def liquidation_level_text(level: dict[str, Any]) -> str:
-    return (
-        f"{compact_usd_price(float(level['price']))}"
-        f"（{float(level['distance_percent']):+.2f}%｜"
-        f"强度 {float(level['intensity']):,.0f} BTC）"
-    )
+    price = f"{float(level['price']):,}".removesuffix(".0")
+    intensity = f"{float(level['intensity']):,}".removesuffix(".0")
+    return f"${price}（{float(level['distance_percent']):+.2f}%｜强度 {intensity} BTC）"
 
 
 def signed_yi(value: float) -> str:
@@ -3481,9 +3477,9 @@ def select_liquidation_levels(
     current_price: float,
     direction: str,
 ) -> list[dict[str, float]]:
-    candidates: list[dict[str, float]] = []
+    levels: list[dict[str, float]] = []
     if not isinstance(points, list):
-        return candidates
+        return []
     for point in points:
         if not isinstance(point, dict):
             continue
@@ -3494,28 +3490,17 @@ def select_liquidation_levels(
             continue
         if not math.isfinite(price) or not math.isfinite(intensity) or price <= 0 or intensity <= 0:
             continue
-        distance_percent = (price / current_price - 1) * 100
+        distance_percent = (price - current_price) / current_price * 100
         if direction == "long" and distance_percent >= 0:
             continue
         if direction == "short" and distance_percent <= 0:
             continue
-        candidates.append({
+        levels.append({
             "price": price,
             "intensity": intensity,
             "distance_percent": distance_percent,
         })
-    nearby = [
-        point
-        for point in candidates
-        if abs(point["distance_percent"]) <= COINGLASS_LIQUIDATION_DISTANCE_LIMIT_PERCENT
-    ]
-    ranked = nearby or candidates
-    strongest = sorted(
-        ranked,
-        key=lambda point: point["intensity"],
-        reverse=True,
-    )[:COINGLASS_LIQUIDATION_LEVEL_LIMIT]
-    return sorted(strongest, key=lambda point: abs(point["distance_percent"]))
+    return sorted(levels, key=lambda level: abs(level["distance_percent"]))
 
 
 def normalize_hyperliquid_liquidation(raw: Any) -> dict[str, Any]:
