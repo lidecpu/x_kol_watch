@@ -9,6 +9,11 @@ on:
         required: false
         default: false
         type: boolean
+      public_kol_delivery:
+        description: Send market overview and translated public KOL posts (requires send_once_key)
+        required: false
+        default: false
+        type: boolean
       market_preview:
         description: Build a fresh market preview without sending Telegram
         required: false
@@ -66,8 +71,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      X_AUTH: ${{ secrets.X_AUTH }}
-      X_CT0: ${{ secrets.X_CT0 }}
+      X_AUTH: ${{ inputs.scan_kol && !inputs.public_kol_delivery && secrets.X_AUTH || '' }}
+      X_CT0: ${{ inputs.scan_kol && !inputs.public_kol_delivery && secrets.X_CT0 || '' }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       SEND_ONCE_KEY: ${{ inputs.send_once_key }}
@@ -120,7 +125,17 @@ jobs:
         env:
           MAX_KOLS: ${{ inputs.max_kols || '0' }}
         run: |
-          if [ "${{ inputs.scan_kol }}" = "true" ]; then
+          if [ "${{ inputs.public_kol_delivery }}" = "true" ]; then
+            if [ "${{ inputs.market_preview }}" = "true" ] || [ "${{ inputs.scan_kol }}" = "true" ] || \
+               [ "${{ inputs.send_kol }}" = "true" ] || [ "$MAX_KOLS" != "0" ] || \
+               ! [[ "$SEND_ONCE_KEY" =~ ^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,100}$ ]]; then
+              echo "::error::Select public_kol_delivery alone, max_kols=0 and a unique send_once_key."
+              exit 1
+            fi
+            cmd=(python x_kol_daily.py --market-only --send)
+            mode="market-before-public-kol"
+            SEND_ONCE_KEY="public-market:$SEND_ONCE_KEY"
+          elif [ "${{ inputs.scan_kol }}" = "true" ]; then
             if [ "${{ inputs.send_kol }}" = "true" ]; then
               cmd=(python x_kol_daily.py --send)
               mode="kol-scan-and-send"
@@ -224,6 +239,13 @@ jobs:
             echo "::warning title=X KOL partial scan::$scan_error_count KOL scan(s) failed; see job summary"
           fi
 
+      - name: Translate and send complete public KOL report
+        if: ${{ success() && inputs.public_kol_delivery }}
+        run: |
+          python -B -u x_kol_daily.py --public-kol --public-retry --send \
+            --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \
+            --telegram-per-kol 8 --telegram-style digest
+
       - name: Save tweet cache
         if: ${{ always() && inputs.market_preview != true && hashFiles('cache/**') != '' }}
         uses: actions/cache/save@v6
@@ -233,7 +255,7 @@ jobs:
           key: x-kol-cache-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload run diagnostics
-        if: always()
+        if: ${{ always() && !inputs.public_kol_delivery }}
         uses: actions/upload-artifact@v7
         with:
           name: x-kol-run-${{ github.run_id }}

@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -164,7 +165,7 @@ TRANSLATION_WORKERS = 2
 TRANSLATION_TOTAL_BUDGET_SECONDS = 120.0
 TRANSLATION_BATCH_PAUSE_SECONDS = 0.25
 LEGACY_TRANSLATION_LIMIT = 4500
-TRANSLATION_VERSION = 2
+TRANSLATION_VERSION = 3
 # Keep the encoded GET request below Google's practical URL limit.
 TRANSLATION_CHUNK_LIMIT = 1600
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
@@ -2278,7 +2279,6 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             f"收益率（截至 {yield_date}）",
             f"2年 {us_treasury_yields['2y']:.2f}% | 5年 {us_treasury_yields['5y']:.2f}%",
             f"10年 {us_treasury_yields['10y']:.2f}% | 30年 {us_treasury_yields['30y']:.2f}%",
-            f"10年-2年利差 {(us_treasury_yields['10y'] - us_treasury_yields['2y']) * 100:+.0f}基点",
         ])
     if eth_staking:
         staking_lines = [
@@ -2329,9 +2329,6 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
                 stablecoin_sections.append(TELEGRAM_VISUAL_GAP)
             stablecoin_sections.extend(fields)
     if stablecoin_sections:
-        if "USDT" in supply and "USDC" in supply:
-            combined = supply["USDT"]["delta"] + supply["USDC"]["delta"]
-            stablecoin_sections.insert(0, f"USDT+USDC 流通量日变化 {signed_yi(combined)}")
         stablecoin_lines.extend(["稳定币", *stablecoin_sections])
     strategy_lines: list[str] = []
     if strategy_btc:
@@ -4870,23 +4867,39 @@ def normalize_translation_source(text: str) -> str:
 def translation_signal_text(text: str) -> str:
     source = normalize_translation_source(text)
     source = re.sub(r"(?:https?://|www\.)\s*\S+", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"(?<!\w)@[A-Za-z0-9_]+", "", source)
     return re.sub(r"\b0x[0-9A-Fa-f]{8,}\b", "", source)
 
 
 def has_english_phrase(text: str) -> bool:
     for segment in re.split(r"[\u4e00-\u9fff]+", translation_signal_text(text)):
         words = re.findall(r"[A-Za-z][A-Za-z'-]*", segment)
-        if len(words) >= 3 and sum(len(word) for word in words) >= 12:
+        symbols = TOKEN_ONLY_TERMS | {"apr", "apy", "etf", "usd", "usdt", "usdc", "ai", "gm"}
+        if (
+            len(words) >= 2
+            and sum(len(word) for word in words) >= 4
+            and any(word.lower() not in symbols for word in words)
+        ):
             return True
     return False
 
 
 def is_mostly_english(text: str) -> bool:
     source = translation_signal_text(text)
+    if is_token_only_text(source):
+        return False
     letters = re.findall(r"[A-Za-z]", source)
     han = re.findall(r"[\u4e00-\u9fff]", source)
-    return len(letters) >= 20 and (
-        not han or len(letters) >= len(han) * 4 or has_english_phrase(source)
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
+    if not han:
+        return has_english_phrase(source) or any(
+            len(word) >= 3 and word.lower() not in (
+                TOKEN_ONLY_TERMS | {"apr", "apy", "etf", "usd", "usdt", "usdc", "ai", "gm"}
+            )
+            for word in words
+        )
+    return has_english_phrase(source) or (
+        len(letters) >= 20 and len(letters) >= len(han) * 4
     )
 
 
@@ -5433,9 +5446,9 @@ def translation_needed(row: dict[str, Any]) -> bool:
     if not row.get("translation_zh"):
         return True
     source = URL_RE.sub("", normalize_translation_source(text)).strip()
-    return (
-        len(source) > LEGACY_TRANSLATION_LIMIT
-        and int(row.get("translation_version") or 0) < TRANSLATION_VERSION
+    return int(row.get("translation_version") or 0) < TRANSLATION_VERSION and (
+        len(source) > LEGACY_TRANSLATION_LIMIT or FINANCIAL_TOKEN.search(source) is not None
+        or strip_promo_tail(source) != source.strip()
     )
 
 
@@ -5450,6 +5463,10 @@ def split_translation_source(text: str, limit: int = TRANSLATION_CHUNK_LIMIT) ->
             if limit // 2 <= match.end() <= limit
         ]
         split_at = max(candidates) if candidates else limit
+        for marker in TRANSLATION_MARKER.finditer(remaining[:split_at + 20]):
+            if marker.start() < split_at < marker.end() and marker.start():
+                split_at = marker.start()
+                break
         chunk = remaining[:split_at].strip()
         if not chunk:
             chunk = remaining[:limit]
@@ -5511,9 +5528,50 @@ def translate_chunk_to_zh(text: str, source_language: str) -> str:
     raise RuntimeError("translation endpoints unavailable")
 
 
+PROMO_TAIL = re.compile(
+    r"(?im)^[ \t]*(?:本条由\s*@[\w.]+\s*赞助[^\n]*|"
+    r"thank you to [^\n]{1,100}for being a sponsor of [^\n]+|"
+    r"(?:点击进入|tap in)[ \t👇↓:：!！]*|"
+    r"(?:立即注册|点击注册|使用我的邀请码|加入我的付费群|use my referral code|sign up with my link)[^\n]*)\s*\Z"
+)
+
+
+def strip_promo_tail(text: str) -> str:
+    return PROMO_TAIL.sub("", text.strip()).strip()
+
+
+AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+FINANCIAL_TOKEN = re.compile(
+    rf"(?<![\w$])(?P<quantity>[+-]?{AMOUNT})(?P<scale>[KMB]?)[ \t]+\$"
+    r"(?P<coin>BTC|ETH|SOL|USDT|USDC|HYPE|UNI|ENA|ZEC|EURC|BNB|XRP|DOGE)\b"
+    rf"|[+-]?\$[+-]?{AMOUNT}(?:[KMBT]\b|[ \t]+(?:million|billion|trillion)\b)?"
+    rf"|(?<![\w.])[+-]?{AMOUNT}(?:%|[KMBT]\b|[ \t]+USD\b)"
+    r"|\$[A-Z][A-Z0-9]{1,14}\b|\b(?:Skydive|Hyperliquid|Lookonchain|Coinbase|BitMine|OpenAI)\b"
+    r"|(?<![\w@])@[A-Za-z0-9_]{1,32}\b"
+)
+TRANSLATION_MARKER = re.compile(r"ZXQ(\d+)QXZ", re.IGNORECASE)
+
+
+def financial_literal(match: re.Match[str]) -> str:
+    raw = match[0]
+    if match["quantity"] is None:
+        return raw.removeprefix("$") if re.match(r"\$[A-Z]", raw) else raw
+    quantity, scale, coin = match["quantity"], match["scale"], match["coin"]
+    if not scale and re.fullmatch(r"(?:19|20)\d{2}", quantity):
+        return f"{quantity} {coin}"
+    if scale:
+        value = Decimal(quantity.replace(",", "")) * {"K": 1000, "M": 10**6, "B": 10**9}[scale]
+        divisor, unit = (10**8, "亿") if abs(value) >= 10**8 else (10000, "万") if abs(value) >= 10000 else (1, "")
+        quantity = ("+" if quantity.startswith("+") else "") + format(value / divisor, "f")
+        if "." in quantity:
+            quantity = quantity.rstrip("0").rstrip(".")
+        quantity += unit
+    return f"{quantity}枚 {coin}"
+
+
 def translation_request(text: str) -> tuple[str, str, str]:
     source = normalize_translation_source(text).strip()
-    translation_source = URL_RE.sub("", source).strip()
+    translation_source = strip_promo_tail(URL_RE.sub("", source))
     if not translation_source:
         raise ValueError("empty translation source")
     # Mixed Chinese/English posts must use auto-detection; forcing sl=en can
@@ -5525,11 +5583,23 @@ def translation_request(text: str) -> tuple[str, str, str]:
 
 
 def translate_source_to_zh(translation_source: str, source_language: str) -> str:
-    return "\n\n".join(
-        translated_chunk
-        for chunk in split_translation_source(translation_source)
-        if (translated_chunk := translate_chunk_to_zh(chunk, source_language))
+    literals = []
+
+    def protect(match: re.Match[str]) -> str:
+        literals.append(financial_literal(match))
+        return f"ZXQ{len(literals) - 1}QXZ"
+
+    if TRANSLATION_MARKER.search(translation_source):
+        raise ValueError("reserved translation marker in source")
+    masked = FINANCIAL_TOKEN.sub(protect, translation_source)
+    translated = "\n\n".join(
+        translate_chunk_to_zh(chunk, source_language) for chunk in split_translation_source(masked)
     )
+    # Translation may reorder clauses, but must return every protected value exactly once.
+    markers = TRANSLATION_MARKER.findall(translated)
+    if sorted(markers) != sorted(map(str, range(len(literals)))):
+        raise ValueError("translation changed protected values")
+    return TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated)
 
 
 def translate_to_zh(text: str) -> str:
@@ -5581,7 +5651,7 @@ def clean_report_text(text: str) -> str:
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    text = URL_RE.sub("", text)
+    text = strip_promo_tail(URL_RE.sub("", text))
     text = re.sub(r"\b(?:x\.com|twitter\.com)\s*/\s*\S+", "", text, flags=re.IGNORECASE)
     text = re.sub(r"地址[:：]\s*\S+(?:\s*…)?", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\bs/\d+\S*(?:\s*…)?", "", text, flags=re.IGNORECASE)
@@ -5798,6 +5868,9 @@ def is_low_signal_row(row: dict[str, Any]) -> bool:
 
 def is_excluded_telegram_row(row: dict[str, Any]) -> bool:
     body = tweet_body(row["tweet"], 900).lower()
+    if not body or (re.search(r"\b(?:giving away|giveaway|lucky winners)\b", body)
+                    and re.search(r"\b(?:to enter|retweet|repost to win)\b", body)):
+        return True
     return any(text_has_term(body, term) for term in EXCLUDED_TELEGRAM_TERMS)
 
 
@@ -5894,14 +5967,32 @@ def telegram_section(number: int, row: dict[str, Any], tweet_chars: int, show_na
     body = tweet_body(tw, tweet_chars)
     if not body:
         return ""
-    when = tweet_time_text(tw)
+    public = tw.get("public_source") == "FxEmbed"
+    when = fmt_time(str(tw.get("created_at", ""))) if public else tweet_time_text(tw)
     name = str(row.get("name") or row.get("handle") or "").strip() or "unknown"
     handle = str(row.get("handle") or "").strip()
     author = name
     if show_name and handle and handle not in author:
         author = f"{author} {handle}"
+    if public and len(body) > 300:
+        body = paragraph_text(body)
+    if row.get("also_reported"):
+        body += "\n同文：" + "、".join(row["also_reported"])
+    if public and not show_name:
+        return f"{when}  {body}"
     title = f"{number}. {author} | {when}" if show_name else f"{number}. {when}"
-    return "\n".join([title, body, *tweet_link_lines(tw)])
+    return f"{title}\n{body}"
+
+
+def paragraph_text(text: str) -> str:
+    parts = []
+    start = 0
+    for stop in re.finditer(r"[。！？；]|[.!?](?=\s)", text):
+        if stop.end() - start >= 135 and len(text) - stop.end() >= 50:
+            parts.append(text[start:stop.end()].strip())
+            start = stop.end()
+    parts.append(text[start:].strip())
+    return "\n".join(parts)
 
 
 def telegram_kol_blocks(rows: list[dict[str, Any]], tweet_chars: int, style: str) -> list[dict[str, Any]]:
@@ -6764,6 +6855,8 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
                     saved_time = original.astimezone(CN_TZ).strftime("%m-%d %H:%M")
             # Format only the first unsent chunk so existing chunk boundaries stay intact.
             text = market_delivery_header(text, saved_time, cn_now(), legacy=legacy)
+        if index > completed_chunks and getattr(args, "public_kol", False):
+            time.sleep(3.2)
         telegram_send_chunk(text)
         record["completed_chunks"] = index + 1
         if item["group_last"]:
@@ -7083,29 +7176,41 @@ def public_scan_pass(
 
 
 def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int) -> list[str]:
-    # Reserve room for the final page number and keep the original link beside its post.
+    # Keep authors together within a page. Only a post larger than a page needs splitting.
     budget = TELEGRAM_MESSAGE_LIMIT - 80
     pages = []
-    lines = []
-    size = 0
+    body = ""
+    count = 0
     for block in blocks:
         title = block["title"]
-        for section in block["sections"]:
-            text = f"## {title}\n{section}" if title else section
-            if len(text) > budget:
-                body, marker, tail = text.partition("\n原帖：")
-                link = marker + tail.split("\n", 1)[0] if marker else ""
-                text = body[:budget - len(link) - 3] + "..." + link
-            if lines and (size + len(text) + 2 > budget or 0 < group_size <= len(lines)):
-                pages.append(lines)
-                lines, size = [], 0
-            size += len(text) + (2 if lines else 0)
-            lines.append(text)
-    if lines:
-        pages.append(lines)
+        for index, section in enumerate(block["sections"]):
+            heading = f"{title}\n" if title and not index else ""
+            if body and (len(body) + 2 + len(heading) + len(section) > budget
+                         or 0 < group_size <= count):
+                pages.append((body, count))
+                body, count = "", 0
+                if title and index:
+                    heading = f"{title}（续）\n"
+            count += 1
+            if len(heading) + len(section) > budget:
+                continued = f"{title}（续）\n" if title else "（续）\n"
+                while len(heading) + len(section) > budget:
+                    room = budget - len(heading)
+                    if room <= 0:
+                        raise ValueError("KOL heading exceeds message limit")
+                    split_at = section.rfind("\n", 0, room)
+                    if split_at < room // 2:
+                        split_at = room
+                    pages.append((heading + section[:split_at], count))
+                    count = 0
+                    section = section[split_at:].lstrip("\n")
+                    heading = continued
+            body += ("\n\n" if body else "") + heading + section
+    if body:
+        pages.append((body, count))
     return [
-        f"KOL推文 {hours}H | 第{i}/{len(pages)}页 | 本页 {len(items)}\n\n" + "\n\n".join(items)
-        for i, items in enumerate(pages, 1)
+        f"KOL推文 {hours}H | 第{i}/{len(pages)}页 | 本页 {n}\n\n{text}"
+        for i, (text, n) in enumerate(pages, 1)
     ]
 
 
@@ -7121,15 +7226,20 @@ def public_preview_rows(results: list[dict[str, Any]], args: argparse.Namespace)
         rows = [row for row in rows if is_focus_row(row)]
         rows.sort(key=lambda r: (-row_signal_score(r), -r["tweet"]["created_at_ms"]))
     seen_ids = set()
-    seen_text = set()
+    seen_text = {}
     counts: dict[str, int] = {}
     selected = []
     for row in rows:
         tweet = row["tweet"]
         handle = row["handle"]
         tid = tweet_id(tweet)
-        key = " ".join(normalize_translation_source(tweet["text"]).split())
-        if tid in seen_ids or (len(key) >= 40 and key in seen_text):
+        key = " ".join(strip_promo_tail(URL_RE.sub("", normalize_translation_source(tweet["text"]))).split())
+        if tid in seen_ids:
+            continue
+        if len(key) >= 40 and key in seen_text:
+            primary = seen_text[key]
+            if primary["handle"] != handle and handle not in primary.get("also_reported", []):
+                primary.setdefault("also_reported", []).append(handle)
             continue
         cap = args.telegram_per_kol
         if focus:
@@ -7137,9 +7247,9 @@ def public_preview_rows(results: list[dict[str, Any]], args: argparse.Namespace)
         if cap > 0 and counts.get(handle, 0) >= cap:
             continue
         seen_ids.add(tid)
-        seen_text.add(key)
         counts[handle] = counts.get(handle, 0) + 1
         selected.append(dict(row, tweet=tweet["_source"]))
+        seen_text[key] = selected[-1]
         if focus and 0 < args.telegram_focus_limit <= len(selected):
             break
     return sorted(selected, key=telegram_row_sort_key)
@@ -7147,6 +7257,14 @@ def public_preview_rows(results: list[dict[str, Any]], args: argparse.Namespace)
 
 def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> int:
     now = cn_now()
+    deliver = args.send and not args.no_send
+    if deliver:
+        sent = load_json(SENT_STATE, {}, strict=True).get("sent", {})
+        if args.send_once_key in sent:
+            if not sent[args.send_once_key].get("completed"):
+                raise RuntimeError("incomplete delivery; verify Telegram progress before retrying")
+            print("public KOL delivery already completed")
+            return 0
     run_id = args.resume_public or f"public-kol-{now:%Y%m%d-%H%M%S-%f}"
     state_path = STATE_DIR / f"{run_id}.json"
     previous = []
@@ -7181,7 +7299,8 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     rows = public_preview_rows(results, args)
     tweets = [row["tweet"] for row in rows]
     stats = {}
-    if tweets and not args.no_translate:
+    incomplete = bool(errors or pending)
+    if tweets and not args.no_translate and not (deliver and incomplete):
         stats = translate_rows(tweets, args.translate_limit, set(), persist=False)
         checkpoint(results)
     checked = len(results) - len(pending)
@@ -7205,7 +7324,8 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     mode = "精华" if args.telegram_mode == "focus" else "完整"
     header.insert(2, f"{mode}版展示 {displayed} 条 | 来源 FxEmbed")
     pages = split_message("\n".join(header))
-    pages.extend(public_report_pages(blocks, args.hours, args.telegram_group_size))
+    content = public_report_pages(blocks, args.hours, args.telegram_group_size)
+    pages.extend(content)
     if not blocks:
         pages.append("本次没有通过筛选的推文。")
     report = "\n\n".join(pages) + "\n"
@@ -7219,7 +7339,17 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
                       "translation": stats, "report": str(path)}, ensure_ascii=False))
     if args.telegram_preview:
         print(report)
-    return 2 if errors or pending else 0
+    if incomplete:
+        return 2
+    if deliver and content:
+        if stats.get("failed") or stats.get("deferred") or any(translation_needed(t) for t in tweets):
+            print("public KOL delivery stopped: translation incomplete", file=sys.stderr)
+            return 2
+        title, body = content[0].split("\n\n", 1)
+        content[0] = f"{title}\n{now:%m-%d %H:%M} | 已查 {checked} 人 | 共 {displayed} 条\n\n{body}"
+        delivery = telegram_send_reports_once(content, args)
+        print(f"sent groups={delivery['groups']} rows={delivery['rows']}")
+    return 0
 
 
 def main() -> int:
@@ -7253,7 +7383,7 @@ def main() -> int:
     ap.add_argument("--send", action="store_true", help="send report to Telegram")
     ap.add_argument("--no-send", action="store_true", help="do not send Telegram after a live scan")
     ap.add_argument("--market-only", action="store_true", help="build only the market overview; never scan KOLs")
-    ap.add_argument("--public-kol", action="store_true", help="local FxEmbed public timeline preview, never send")
+    ap.add_argument("--public-kol", action="store_true", help="public timelines; delivery requires --send and --send-once-key")
     ap.add_argument("--public-retry", action="store_true", help="one delayed pass for incomplete public timelines")
     ap.add_argument("--resume-public", help="public preview run ID; retry only incomplete or unvisited accounts")
     ap.add_argument("--send-once-key", default="", help="explicit idempotency key for Telegram sending")
@@ -7266,17 +7396,27 @@ def main() -> int:
         help="target translations per run; current scan is always completed even above it; 0 means no limit",
     )
     ap.add_argument("--cache-recent", type=int, default=0, help="print recent tweets from local cache, no web scan")
-    ap.add_argument("--telegram-chars", type=int, default=0, help="max chars per tweet in Telegram; 0 keeps full text")
-    ap.add_argument("--telegram-per-kol", type=int, default=0, help="max tweets per KOL in Telegram; 0 means no limit")
-    ap.add_argument("--telegram-group-size", type=int, default=20, help="max tweets per Telegram message group; 0 means one group")
-    ap.add_argument("--telegram-style", choices=["digest", "list"], default="list")
-    ap.add_argument("--telegram-mode", choices=["full", "focus"], default="full", help="full sends all selected tweets; focus filters noisy tweets and merges threads")
+    ap.add_argument("--telegram-chars", type=int, help="max chars per tweet in Telegram; 0 keeps full text")
+    ap.add_argument("--telegram-per-kol", type=int, help="max displayed tweets per KOL; public default 8, 0 means no limit")
+    ap.add_argument("--telegram-group-size", type=int, help="max tweets per message group; 0 uses length only")
+    ap.add_argument("--telegram-style", choices=["digest", "list"])
+    ap.add_argument("--telegram-mode", choices=["full", "focus"], default="full", help="full or optional focus digest")
     ap.add_argument("--telegram-focus-limit", type=int, default=0, help="max tweets/thread summaries in focus mode; 0 means no limit")
-    ap.add_argument("--telegram-focus-per-kol", type=int, default=DEFAULT_FOCUS_PER_KOL, help="max focus rows per KOL; 0 means no per-KOL cap")
+    ap.add_argument("--telegram-focus-per-kol", type=int, help="max focus rows per KOL; public focus defaults to one")
     ap.add_argument("--include-low-signal", action="store_true", help="include short replies, CTA text, and low-signal tweets in Telegram output")
     ap.add_argument("--telegram-preview", action="store_true", help="print Telegram compact format")
     ap.add_argument("--dry-run", action="store_true", help="parse config only")
     args = ap.parse_args()
+    if args.telegram_style is None:
+        args.telegram_style = "digest" if args.public_kol else "list"
+    if args.telegram_per_kol is None:
+        args.telegram_per_kol = 8 if args.public_kol else 0
+    if args.telegram_focus_per_kol is None:
+        args.telegram_focus_per_kol = 1 if args.public_kol else DEFAULT_FOCUS_PER_KOL
+    if args.telegram_chars is None:
+        args.telegram_chars = 120 if args.public_kol and args.telegram_mode == "focus" else 0
+    if args.telegram_group_size is None:
+        args.telegram_group_size = 0 if args.public_kol else 20
     if args.public_retry and not args.public_kol:
         ap.error("--public-retry requires --public-kol")
     if args.limit is None:
@@ -7286,9 +7426,16 @@ def main() -> int:
     ):
         ap.error("--resume-public requires --public-kol and its printed run ID")
     if args.public_kol:
-        if (args.send or args.market_only or args.cache_recent or args.translate_cache or args.cdp_url
+        if args.send and not args.no_send:
+            if (not args.send_once_key.strip() or args.no_translate or args.telegram_preview or args.resume_public
+                    or args.handles or args.max_kols or args.telegram_mode != "full"
+                    or not 1 <= args.telegram_per_kol <= 8 or args.telegram_chars):
+                ap.error("public delivery requires a unique key, fresh full roster and translated full posts (1-8 per KOL)")
+            args.send_once_key = "public-kol:" + args.send_once_key.strip()
+            args.translate_limit = 0
+        if (args.market_only or args.cache_recent or args.translate_cache or args.cdp_url
                 or args.cloudflare_probe or args.cloudflare_cdp_probe or args.cookie_cdp_url or args.headed):
-            ap.error("--public-kol is a preview only; no send, cache or browser modes")
+            ap.error("--public-kol cannot use market, cache or browser modes")
         if not 1 <= args.hours <= 168 or not 0 <= args.limit <= 100 or min(
             args.max_kols, args.translate_limit, args.telegram_group_size, args.telegram_per_kol,
             args.telegram_focus_per_kol, args.telegram_focus_limit, args.telegram_chars,
@@ -7402,6 +7549,8 @@ def main() -> int:
         if args.dry_run:
             print(json.dumps({"ok": True, "kols": len(kols), "pinned": pinned, "source": "FxEmbed"}))
             return 0
+        if args.send and not args.no_send and pinned != len(kols):
+            ap.error("public delivery requires a verified ID for every account")
         print(f"[public-kol] pinned={pinned}/{len(kols)}", file=sys.stderr, flush=True)
         return public_kol_preview(kols, args)
     if args.cloudflare_probe or args.cloudflare_cdp_probe:

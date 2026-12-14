@@ -174,8 +174,13 @@ class MarketReportingTests(unittest.TestCase):
         self.assertIn("成交（99家） 3000.00亿", summary)
         self.assertIn("持仓（98家） 800.00亿", summary)
         self.assertIn("币安永续费率 BTC +0.0024% | ETH -0.0012%", summary)
-        self.assertIn("10年-2年利差 +35基点", summary)
-        self.assertIn("USDT+USDC 流通量日变化 +2.00亿", summary)
+        self.assertNotIn("利差", summary)
+        self.assertIn("2年 4.51% | 5年 4.64%", summary)
+        self.assertIn("10年 4.86% | 30年 5.26%", summary)
+        self.assertNotIn("USDT+USDC", summary)
+        for symbol in ("USDT", "USDC"):
+            self.assertIn(f"{symbol}流通 100.00亿 | +1.00亿", summary)
+        self.assertEqual(summary.count("现货成交 100.00亿"), 2)
         self.assertEqual(len(market.telegram_report_chunks([market.build_market_report(24, summary)])), 1)
         self.assertNotIn("数据提示", summary)
 

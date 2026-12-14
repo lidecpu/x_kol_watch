@@ -377,12 +377,16 @@ class PublicKolTests(unittest.TestCase):
                          "https://api.fxtwitter.com/2/profile/Alice/statuses?with_replies=1&cursor=a%26b")
         self.assertEqual({k.lower() for k in request.headers}, {"user-agent", "accept"})
 
-    def test_original_link_is_distinct_from_older_citations(self):
+    def test_telegram_hides_source_and_citations_without_losing_post_id(self):
         source = post(text="Bitcoin ETF update https://x.com/other/status/123 https://[bad")
         tweet = kol.public_post(source, "@Alice", NOW)
-        self.assertEqual(kol.tweet_link_lines(tweet), [
-            "原帖：" + tweet["url"], "引用链接：https://x.com/other/status/123",
-        ])
+        tweet["external_urls"].append("https://arkm.com/explorer/address/0x1234")
+        row = {"name": "Alice", "handle": "@Alice", "tweet": tweet}
+        for style in ("list", "digest"):
+            section = kol.telegram_kol_blocks([row], 0, style)[0]["sections"][0]
+            self.assertIn("Bitcoin ETF update", section)
+            self.assertNotRegex(section, r"https?://|原帖：|引用链接：|链接：")
+        self.assertEqual(kol.tweet_id(tweet), source["id"])
 
     def test_cli_preview_preserves_cache_and_never_uses_login(self):
         with tempfile.TemporaryDirectory() as root:
@@ -406,7 +410,8 @@ class PublicKolTests(unittest.TestCase):
             self.assertNotIn("市场全景", text)
             report = next(Path(root).glob("public-kol-*.md")).read_text(encoding="utf-8")
             self.assertIn("部分", report)
-            self.assertIn("https://x.com/Alice/status/", report)
+            self.assertNotRegex(report, r"https?://|原帖：|引用链接：")
+            self.assertIn("完整版展示 1 条", report)
             self.assertEqual(len(list(Path(root).glob("public-kol-*.json"))), 1)
 
     def test_interrupted_run_resumes_only_incomplete_handles_in_original_window(self):
@@ -431,6 +436,28 @@ class PublicKolTests(unittest.TestCase):
             data = json.loads(checkpoint.read_text(encoding="utf-8"))
             self.assertEqual([len(r["tweets"]) for r in data["results"]], [1, 2, 1])
             self.assertNotIn(post(-60)["id"], str(data))
+
+    def test_default_public_digest_caps_display_without_limiting_collection(self):
+        data = page(*(post(i, text=f"Bitcoin ETF update {i} " + "news " * 40) for i in range(1, 11)))
+        for flags, expected in (([], 8), (["--telegram-mode", "focus"], 1),
+                                (["--telegram-mode", "focus", "--telegram-focus-per-kol", "2"], 2),
+                                (["--telegram-per-kol", "0"], 10)):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as root, \
+                    patch.multiple(kol, STATE_DIR=Path(root), REPORT_DIR=Path(root), cn_now=lambda: NOW), \
+                    patch.object(kol, "parse_kols", return_value=KOLS[:1]), \
+                    patch.object(kol, "fetch_public_page", return_value=data), \
+                    patch.object(kol.sys, "argv", ["kol", "--public-kol", "--no-translate", *flags]), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                self.assertEqual(kol.main(), 0)
+                stats = json.loads(output.getvalue())
+                self.assertEqual(stats["tweets"], 10)
+                self.assertEqual(stats["displayed"], expected)
+                text = Path(stats["report"]).read_text(encoding="utf-8")
+                self.assertNotIn("https://", text)
+                if "focus" in flags:
+                    self.assertLessEqual(len(text.splitlines()[-1].split("  ", 1)[1]), 123)
+                else:
+                    self.assertIn("news " * 39, text)
 
     def test_preview_splits_by_length_not_only_count(self):
         sections = [{"title": "", "sections": [str(i) + "a" * 1500], "count": 1} for i in range(7)]
@@ -474,12 +501,38 @@ class PublicKolTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "mismatch"):
                 kol.main()
 
-    def test_oversized_section_preserves_original_link(self):
-        link = "原帖：https://x.com/Alice/status/12345"
-        blocks = [{"title": "", "sections": ["x" * 5000 + "\n" + link], "count": 1}]
-        page_text = kol.public_report_pages(blocks, 24, 0)[0]
-        self.assertLessEqual(len(page_text), kol.TELEGRAM_MESSAGE_LIMIT)
-        self.assertTrue(page_text.endswith(link))
+    def test_author_only_once_per_page_with_date_and_continuation(self):
+        rows = [{"name": "Alice", "handle": "@Alice", "tweet": kol.public_post(
+            post(age, text="正文" * 800), "@Alice", NOW)} for age in (30, 60, 8640)]
+        pages = kol.public_report_pages(kol.telegram_kol_blocks(rows, 0, "digest"), 24, 0)
+        self.assertEqual(len(pages), 2)
+        self.assertTrue(all(p.count("@Alice") == 1 for p in pages))
+        self.assertIn("12-15 01:59", pages[0])
+        self.assertIn("12-14 23:36", pages[1])
+        self.assertIn("续", pages[1])
+        self.assertEqual([kol.telegram_report_row_count(p) for p in pages], [2, 1])
+
+    def test_oversized_section_is_split_without_loss(self):
+        blocks = [{"title": "", "sections": ["x" * 5000], "count": 1}]
+        pages = kol.public_report_pages(blocks, 24, 0)
+        self.assertTrue(all(len(p) <= kol.TELEGRAM_MESSAGE_LIMIT for p in pages))
+        self.assertEqual(sum(p.count("x") for p in pages), 5000)
+        self.assertEqual(sum(kol.telegram_report_row_count(p) for p in pages), 1)
+
+    def test_dedupe_only_identical_news_not_different_amounts(self):
+        text = "A whale transferred 500 $BTC from an unknown wallet to Binance. "
+        results = [
+            dict(item, tweets=[kol.public_post(post(i + 1, item["name"], text=body), item["handle"], NOW)])
+            for i, (item, body) in enumerate(zip(KOLS, [
+                text + "https://example.org/1", text + "https://example.org/2",
+                text.replace("500", "510"), text.replace("to Binance", "to Coinbase"),
+            ]))
+        ]
+        args = kol.argparse.Namespace(telegram_mode="full", telegram_per_kol=8, include_low_signal=False)
+        rows = kol.public_preview_rows(results, args)
+        self.assertEqual(len(rows), 3)
+        self.assertIn("@Bob", kol.telegram_section(1, rows[0], 0))
+        self.assertNotIn("https://", kol.telegram_section(1, rows[0], 0))
 
     def test_public_mode_cannot_send_or_run_browser(self):
         for flag in ("--send", "--market-only", "--cloudflare-probe", "--headed"):
@@ -487,6 +540,49 @@ class PublicKolTests(unittest.TestCase):
                     redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 kol.main()
             self.assertEqual(raised.exception.code, 2)
+
+    def test_formal_delivery_is_explicit_translated_and_idempotent(self):
+        roster = [KOLS[0] | {"user_id": "123"}]
+        data = page(post(10) | {"author": {"id": "123", "screen_name": "Alice"}})
+        argv = ["kol", "--public-kol", "--send", "--send-once-key", "offline"]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+        ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                patch.object(kol, "fetch_public_page", return_value=data) as fetch, \
+                patch.object(kol, "translate_source_to_zh", return_value="比特币 ETF 最新市场消息。"), \
+                patch.object(kol, "telegram_send_chunk") as send, patch.object(kol.time, "sleep"), \
+                patch.object(kol, "load_dotenv", side_effect=AssertionError), \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(send.call_count, 1)
+            text = send.call_args.args[0]
+            self.assertIn("比特币 ETF", text)
+            self.assertNotIn("https:", text)
+            self.assertEqual(kol.telegram_report_row_count(text), 1)
+
+    def test_partial_or_untranslated_public_report_never_sends(self):
+        roster = [KOLS[0] | {"user_id": "123"}]
+        data = page(post(10) | {"author": {"id": "123", "screen_name": "Alice"}})
+        for response, code in ((error(404), 2), (data, 2)):
+            with tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+            ), patch.object(kol.sys, "argv", ["kol", "--public-kol", "--send", "--send-once-key", "offline"]), \
+                    patch.object(kol, "parse_kols", return_value=roster), patch.object(kol.time, "sleep"), \
+                    patch.object(kol, "fetch_public_page", side_effect=[response]), \
+                    patch.object(kol, "translate_source_to_zh", side_effect=ValueError("bad amount")), \
+                    patch.object(kol, "telegram_send_chunk", side_effect=AssertionError), \
+                    redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(kol.main(), code)
+
+    def test_giveaway_filter_requires_a_call_to_participate(self):
+        self.assertTrue(kol.is_excluded_telegram_row({"tweet": {
+            "text": "Giving away $20,000 in Bitcoin. To enter: like and retweet.",
+        }}))
+        self.assertFalse(kol.is_excluded_telegram_row({"tweet": {
+            "text": "Researchers have uncovered a Bitcoin giveaway fraud.",
+        }}))
 
     def test_dry_run_filters_without_network_or_credentials(self):
         output = io.StringIO()

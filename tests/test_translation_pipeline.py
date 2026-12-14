@@ -1,0 +1,65 @@
+import unittest
+from unittest.mock import patch
+
+import x_kol_daily as kol
+
+
+class TranslationDetectionTests(unittest.TestCase):
+    def test_quantities_prices_and_tickers_survive_translation(self):
+        text = ("Moved 700 $BTC ($32.76M), 7,578 $ETH and 1.17M $SOL, up +2.5%. "
+                "Opened a $9.02M $BTC long. In 2026 $BTC rose. Skydive launched.")
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=lambda s, _: s.replace("Moved", "转移")):
+            out = kol.translate_source_to_zh(text, "auto")
+        self.assertIn("700枚 BTC", out)
+        self.assertIn("7,578枚 ETH", out)
+        self.assertIn("117万枚 SOL", out)
+        self.assertIn("$32.76M", out)
+        self.assertIn("$9.02M BTC", out)
+        self.assertIn("+2.5%", out)
+        self.assertNotIn("2026枚", out)
+        self.assertIn("Skydive", out)
+
+    def test_missing_or_duplicated_financial_marker_fails_closed(self):
+        for translate in (lambda s, _: "丢失金额", lambda s, _: s + s):
+            with patch.object(kol, "translate_chunk_to_zh", side_effect=translate), \
+                    self.assertRaises(ValueError):
+                kol.translate_source_to_zh("Transferred 700 $BTC for $32.76M.", "auto")
+
+    def test_old_unit_translation_is_invalidated(self):
+        self.assertTrue(kol.translation_needed({
+            "text": "They bought 7,578 $ETH.", "translation_zh": "买了7,578美元 ETH。",
+            "translation_version": 2,
+        }))
+
+    def test_ad_tail_only_not_news(self):
+        news = "以太坊验证器密钥注册。赞助商公布了季度财报。"
+        self.assertEqual(kol.clean_report_text(news + "\n\n本条由@bitget_zh赞助，「买美股」"), news)
+        self.assertEqual(kol.clean_report_text(news + "\n\nTap in 👇\nhttps://example.org"), news)
+        self.assertEqual(kol.clean_report_text(news), news)
+        self.assertEqual(kol.clean_report_text("BTC price update.\nThank you to Grayscale for being a sponsor of the CoinDesk Media Network."), "BTC price update.")
+
+    def test_short_english_news_requires_translation(self):
+        for text in (
+            "JUST IN: ETF approved.",
+            "Buy Bitcoin now.",
+            "No rate cut.",
+            "Approved!",
+            "比特币消息：ETF approved.",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(kol.translation_needed({"text": text}))
+
+    def test_symbols_urls_and_chinese_do_not_require_translation(self):
+        for text in (
+            "$BTC $ETH",
+            "BTC ETH SOL",
+            "gm",
+            "BTC/USD",
+            "@OpenAI @saylor",
+            "#Bitcoin",
+            "ETH 质押 APR 3.5%",
+            "BTC突破70000美元",
+            "https://example.com/english-news",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(kol.translation_needed({"text": text}))
