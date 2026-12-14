@@ -34,6 +34,78 @@ def error(code):
 
 
 class PublicKolTests(unittest.TestCase):
+    def test_known_account_uses_verified_id_for_all_pages_and_retry(self):
+        user = {"screen_name": "alice", "id": "123", "protected": False}
+        first = page(post(10) | {"author": user}, cursor="part2")
+        last = page(post(30) | {"author": user})
+        with patch.object(kol, "fetch_public_page", side_effect=[first, error(404), last]) as fetch, \
+                patch.object(kol, "fetch_public_profile", side_effect=AssertionError), \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols([KOLS[0] | {"user_id": "123"}], NOW, 24, 0, retry=True)
+        self.assertEqual([c.args for c in fetch.call_args_list], [
+            ("@id:123", ""), ("@id:123", "part2"), ("@id:123", "part2"),
+        ])
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(len(rows[0]["tweets"]), 2)
+
+    def test_known_identity_cannot_silently_change_or_become_private(self):
+        user = {"screen_name": "alice", "id": "123", "protected": False}
+        for changes, expected in (({"screen_name": "newname"}, "identity_mismatch"),
+                                  ({"id": "456"}, "identity_mismatch"),
+                                  ({"protected": True}, "protected")):
+            with self.subTest(changes=changes), patch.object(kol.time, "sleep"), \
+                    patch.object(kol, "fetch_public_page", return_value=page(
+                        post(10) | {"author": user | changes}, cursor="more")) as fetch, \
+                    patch.object(kol, "fetch_public_profile", side_effect=AssertionError), \
+                    redirect_stderr(io.StringIO()):
+                result = kol.scan_public_kols([KOLS[0] | {"user_id": "123"}], NOW, 24, 0, retry=True)[0]
+            self.assertEqual(result["error"], expected)
+            self.assertFalse(result["tweets"])
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_known_account_ignores_other_authors_and_stops_on_restriction(self):
+        with patch.object(kol.time, "sleep"), patch.object(kol, "fetch_public_page", side_effect=[
+            page(post(10, "Bob") | {"author": {"screen_name": "Bob", "id": "234"}},
+                 post() | {"author": {"screen_name": "Alice", "id": "123", "protected": False}}),
+            error(429),
+        ]) as fetch, redirect_stderr(io.StringIO()):
+            results = kol.scan_public_kols([KOLS[0] | {"user_id": "123"}, *KOLS[1:]], NOW, 24, 0, retry=True)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(results[0]["tweets"]), 1)
+        self.assertEqual([r["status"] for r in results], ["ok", "error", "unvisited", "unvisited"])
+
+    def test_id_map_is_case_insensitive_and_rejects_ambiguous_ids(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "ids.json"
+            path.write_text('{"@alice": "123"}', encoding="utf-8")
+            rows = kol.public_roster(KOLS, path)
+            self.assertEqual(rows[0]["user_id"], "123")
+            self.assertNotIn("user_id", rows[1])
+            for data in ({"@alice": "123", "@bob": "123"}, {"@alice": "0"},
+                         {"@Alice": "123", "@alice": "456"}, {"@alice": "bad"}):
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    kol.public_roster(KOLS, path)
+
+    def test_changed_identity_cannot_mix_previous_posts_with_new_account(self):
+        previous = [dict(KOLS[0], user_id="123", status="ok", tweets=[post()])]
+        with patch.object(kol, "fetch_public_page", side_effect=AssertionError), \
+                self.assertRaisesRegex(ValueError, "ID changed"):
+            kol.scan_public_kols([KOLS[0] | {"user_id": "456"}], NOW, 24, 0, previous=previous)
+
+    def test_empty_window_recheck_can_follow_a_valid_second_page(self):
+        author = {"screen_name": "alice", "id": "123", "protected": False}
+        old = post(90000) | {"author": author}
+        fresh = post(60) | {"author": author}
+        with patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), \
+                patch.object(kol, "fetch_public_page", side_effect=[
+                    error(404), page(old), page(old, cursor="more"), page(fresh),
+                ]) as fetch, patch.object(kol, "fetch_public_profile", side_effect=AssertionError):
+            result = kol.scan_public_kols([KOLS[0] | {"user_id": "123"}], NOW, 24, 0, retry=True)[0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(fetch.call_args.args, ("@id:123", "more"))
+        self.assertEqual([kol.tweet_id(t) for t in result["tweets"]], [fresh["id"]])
+
     def scan(self, responses, count=1, limit=0):
         with patch.object(kol, "fetch_public_page", side_effect=responses) as fetch, \
                 patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):

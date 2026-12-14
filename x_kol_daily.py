@@ -6785,6 +6785,25 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
     }
 
 
+def public_roster(kols: list[dict[str, str]], path: Path) -> list[dict[str, str]]:
+    """Keep the enabled list authoritative. IDs identify accounts, never cached content."""
+    mapping = load_json(path, {}, strict=True)
+    if not isinstance(mapping, dict):
+        raise ValueError("invalid public account map")
+    ids = {}
+    for handle, uid in mapping.items():
+        key = handle.lower()
+        if (not re.fullmatch(r"@[a-z0-9_]{1,32}", key)
+                or not isinstance(uid, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", uid)
+                or key in ids or uid in ids.values()):
+            raise ValueError(f"invalid or duplicate public account mapping: {handle}")
+        ids[key] = uid
+    return [
+        dict(kol, user_id=uid) if (uid := ids.get(kol["handle"].lower())) else kol
+        for kol in kols
+    ]
+
+
 def fetch_public_json(url: str) -> dict[str, Any]:
     request = urllib.request.Request(url, headers={
         "Accept": "application/json",
@@ -6851,6 +6870,11 @@ def scan_public_kols(
         saved.get(k["handle"], dict(name=k["name"], handle=k["handle"], status="unvisited", tweets=[]))
         for k in kols
     ]
+    for kol, result in zip(kols, results):
+        if result["status"] != "unvisited" and result.get("user_id") != kol.get("user_id"):
+            raise ValueError("public account ID changed; start a fresh scan")
+        if kol.get("user_id"):
+            result["user_id"] = kol["user_id"]
     stopped = public_scan_pass(results, now, hours, limit, checkpoint)
     if stopped or not retry:
         return results
@@ -6903,11 +6927,11 @@ def public_scan_pass(
         invalid = False
         stop = False
         error = ""
-        stage = "timeline"
-        user_id = None
+        user_id = result.get("user_id")
+        stage = "timeline_by_id" if user_id else "timeline"
         page_number = 0
         try:
-            if retrying and result.get("error") in ("http_404", "http_500"):
+            if not user_id and retrying and result.get("error") in ("http_404", "http_500"):
                 stage = "profile"
                 time.sleep(1)
                 profile = fetch_public_profile(handle)
@@ -6952,11 +6976,15 @@ def public_scan_pass(
                     if not isinstance(author, dict) or not author.get("screen_name"):
                         invalid = True
                         continue
-                    if str(author["screen_name"]).lower() != handle[1:].lower():
+                    same_handle = str(author["screen_name"]).lower() == handle[1:].lower()
+                    if user_id and same_handle != (str(author.get("id")) == user_id):
+                        error = "identity_mismatch"
+                        break
+                    if not same_handle:
                         continue
-                    if user_id and str(author.get("id")) != user_id:
-                        invalid = True
-                        continue
+                    if author.get("protected") is True:
+                        error = "protected"
+                        break
                     stamp = row.get("created_timestamp")
                     if isinstance(stamp, (float, int)) and stamp > now.timestamp():
                         # A resumed scan may see posts published after its fixed end time.
@@ -6978,6 +7006,9 @@ def public_scan_pass(
                             posts[key] = post
                     elif row.get("text") and not row.get("replying_to"):
                         invalid = True
+                if error:
+                    posts.clear()
+                    break
                 paging = data.get("cursor")
                 if not isinstance(paging, dict) or "bottom" not in paging:
                     error = "invalid_cursor"
@@ -7007,9 +7038,6 @@ def public_scan_pass(
                         verified = False
                         time.sleep(2)
                         continue
-                    break
-                if stage == "confirm_empty":
-                    error = "unconfirmed_window"
                     break
                 if cursor in cursors:
                     error = "cursor_loop"
@@ -7369,9 +7397,12 @@ def main() -> int:
     if args.max_kols > 0:
         kols = kols[:args.max_kols]
     if args.public_kol:
+        kols = public_roster(kols, ROOT / "public_kol_ids.json")
+        pinned = sum("user_id" in row for row in kols)
         if args.dry_run:
-            print(json.dumps({"ok": True, "kols": len(kols), "source": "FxEmbed"}))
+            print(json.dumps({"ok": True, "kols": len(kols), "pinned": pinned, "source": "FxEmbed"}))
             return 0
+        print(f"[public-kol] pinned={pinned}/{len(kols)}", file=sys.stderr, flush=True)
         return public_kol_preview(kols, args)
     if args.cloudflare_probe or args.cloudflare_cdp_probe:
         if len(kols) > 2:
