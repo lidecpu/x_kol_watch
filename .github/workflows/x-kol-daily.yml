@@ -4,6 +4,11 @@ run-name: X KOL Daily ${{ inputs.send_once_key || github.event_name }}
 on:
   workflow_dispatch:
     inputs:
+      public_kol_preview:
+        description: Check public KOL timelines only (no X login, translation or Telegram)
+        required: false
+        default: false
+        type: boolean
       market_preview:
         description: Build a fresh market preview without sending Telegram
         required: false
@@ -38,8 +43,26 @@ permissions:
   contents: read
 
 jobs:
+  public-kol-preview:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.public_kol_preview }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.6"
+      - name: Check public timelines
+        env:
+          MAX_KOLS: ${{ inputs.max_kols || '0' }}
+        run: python -B -u x_kol_daily.py --public-kol --no-translate --no-send --max-kols "$MAX_KOLS"
+
   scan:
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.public_kol_preview }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:

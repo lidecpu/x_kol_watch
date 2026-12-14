@@ -20,7 +20,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -5282,6 +5282,15 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
         ),
         reverse=True,
     )
+    stats = translate_rows(rows, limit, priority_ids, persist=True)
+    store["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    save_json(TWEET_STORE, store)
+    return stats
+
+
+def translate_rows(
+    rows: list[dict[str, Any]], limit: int, priority_ids: set[str], *, persist: bool,
+) -> dict[str, int]:
     priority_needed = sum(
         1
         for row in rows
@@ -5291,17 +5300,19 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
     translated = 0
     skipped = 0
     failed = 0
+    over_limit = 0
     selected: list[dict[str, Any]] = []
     for row in rows:
         row_id = str(row.get("id") or "")
-        if limit > 0 and len(selected) >= limit and row_id not in priority_ids:
-            break
         if not translation_needed(row):
             skipped += 1
             continue
+        if limit > 0 and len(selected) >= limit and row_id not in priority_ids:
+            over_limit += 1
+            continue
         selected.append(row)
 
-    translation_cache = load_json(TRANSLATION_CACHE, {}, strict=True)
+    translation_cache = load_json(TRANSLATION_CACHE, {}, strict=True) if persist else {}
     pending_by_key: dict[str, dict[str, Any]] = {}
     cache_changed = False
     for row in selected:
@@ -5375,9 +5386,9 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
                 and translation_budget.remaining_seconds > TRANSLATION_BATCH_PAUSE_SECONDS
             ):
                 time.sleep(TRANSLATION_BATCH_PAUSE_SECONDS)
-    if cache_changed:
+    if cache_changed and persist:
         save_json(TRANSLATION_CACHE, translation_cache)
-    deferred = sum(
+    deferred = over_limit + sum(
         len(item["rows"])
         for item in pending_items[processed_items:]
     )
@@ -5387,8 +5398,6 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
         file=sys.stderr,
         flush=True,
     )
-    store["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
-    save_json(TWEET_STORE, store)
     priority_pending = sum(
         1
         for row in rows
@@ -5599,11 +5608,16 @@ def tweet_link_lines(tweet: dict[str, Any]) -> list[str]:
         url = str(raw).strip().rstrip(".,!?;:，。！？；：)]}）】")
         if url.lower().startswith("www."):
             url = "https://" + url
-        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        try:
+            host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        except ValueError:
+            continue
         if host in {"t.co", "www.t.co"}:
             continue
         if url.startswith(("http://", "https://")) and url not in urls:
             urls.append(url)
+    if tweet.get("public_source") == "FxEmbed":
+        return [("原帖：" if url == tweet["url"] else "引用链接：") + url for url in urls]
     return [f"链接：{url}" for url in urls]
 
 
@@ -6771,10 +6785,298 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
     }
 
 
+def fetch_public_page(handle: str, cursor: str) -> dict[str, Any]:
+    params = {"with_replies": "1"}
+    if cursor:
+        params["cursor"] = cursor
+    url = f"https://api.fxtwitter.com/2/profile/{handle[1:]}/statuses?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "User-Agent": "x-kol-watch/1.0 (+https://github.com/lidecpu/x_kol_watch)",
+    })
+    with urllib.request.urlopen(request, timeout=12) as response:
+        return json.load(response)
+
+
+def public_post(row: Any, handle: str, now: dt.datetime) -> dict[str, Any] | None:
+    if not isinstance(row, dict) or row.get("type") != "status":
+        return None
+    author = row.get("author")
+    if not isinstance(author, dict) or str(author.get("screen_name")).lower() != handle[1:].lower():
+        return None
+    if row.get("replying_to") or row.get("reposted_by"):
+        return None
+    text = row.get("text")
+    stamp = row.get("created_timestamp")
+    if not isinstance(text, str) or not text.strip() or not isinstance(stamp, (int, float)):
+        return None
+    identifier = str(row.get("id", ""))
+    if not re.fullmatch(r"[1-9][0-9]{14,19}", identifier):
+        return None
+    url = f"https://x.com/{handle[1:]}/status/{identifier}"
+    created = x_snowflake_created_at(url, now)
+    if not created or not 0 <= created.timestamp() - stamp < 1:
+        return None
+    return {
+        "handle": handle, "text": text.strip(), "url": url, "external_urls": [url], "public_source": "FxEmbed",
+        "created_at": created.isoformat(), "created_at_ms": round(created.timestamp() * 1000),
+    }
+
+
+def scan_public_kols(
+    kols: list[dict[str, str]], now: dt.datetime, hours: int, limit: int,
+    *, previous: list[dict[str, Any]] | None = None,
+    checkpoint: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> list[dict[str, Any]]:
+    cutoff = (now.timestamp() - hours * 3600) * 1000
+    saved = {r["handle"]: r for r in previous or []}
+    results = [
+        saved.get(k["handle"], dict(name=k["name"], handle=k["handle"], status="unvisited", tweets=[]))
+        for k in kols
+    ]
+    failures = 0
+    for index, result in enumerate(results, 1):
+        if result["status"] == "ok":
+            continue
+        handle = result["handle"]
+        cursor = result.pop("next_page", "")
+        cursors = {cursor} if cursor else set()
+        posts = {tweet_id(p): p for p in result["tweets"]}
+        verified = False
+        invalid = False
+        stop = False
+        error = ""
+        try:
+            for page_number in range(5):
+                if index > 1 or page_number:
+                    time.sleep(1)
+                data = fetch_public_page(handle, cursor)
+                code = data.get("code") if isinstance(data, dict) else None
+                if isinstance(code, int) and code >= 400:
+                    raise urllib.error.HTTPError("", code, "FxEmbed", {}, None)
+                if code != 200 or not isinstance(data.get("results"), list):
+                    raise ValueError("invalid timeline")
+                failures = 0
+                page_times = []
+                for row in data["results"]:
+                    if not isinstance(row, dict) or row.get("type") != "status":
+                        invalid = True
+                        continue
+                    if row.get("replying_to") or row.get("reposted_by"):
+                        continue
+                    author = row.get("author")
+                    if not isinstance(author, dict) or not author.get("screen_name"):
+                        invalid = True
+                        continue
+                    if str(author["screen_name"]).lower() != handle[1:].lower():
+                        continue
+                    stamp = row.get("created_timestamp")
+                    if isinstance(stamp, (float, int)) and stamp > now.timestamp():
+                        # A resumed scan may see posts published after its fixed end time.
+                        if stamp <= cn_now().timestamp():
+                            continue
+                        invalid = True
+                        continue
+                    post = public_post(row, handle, now)
+                    if post:
+                        verified = True
+                        key = tweet_id(post)
+                        if key not in posts or posts[key]["text"] != post["text"]:
+                            posts[key] = post
+                        page_times.append(post["created_at_ms"])
+                    elif row.get("text"):
+                        invalid = True
+                paging = data.get("cursor")
+                if not isinstance(paging, dict) or "bottom" not in paging:
+                    error = "invalid_cursor"
+                    break
+                cursor = paging["bottom"]
+                if cursor is not None and not isinstance(cursor, str):
+                    error = "invalid_cursor"
+                    break
+                count = sum(p["created_at_ms"] >= cutoff for p in posts.values())
+                if limit and (count > limit or count == limit and cursor):
+                    error = "post_limit"
+                    break
+                if not cursor:
+                    break
+                if cursor in cursors:
+                    error = "cursor_loop"
+                    break
+                cursors.add(cursor)
+                # Do not use scattered old posts or a pin as a timeline boundary.
+                if len(page_times) >= 3 and cutoff > page_times[-3] > page_times[-2] > page_times[-1]:
+                    break
+            else:
+                error = "page_limit"
+        except urllib.error.HTTPError as exc:
+            error = f"http_{exc.code}"
+            stop = exc.code in (401, 403, 429)
+            failures = failures + 1 if exc.code >= 500 else 0
+            exc.close()
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            error = type(exc).__name__
+            failures += 1
+        recent = sorted(
+            (p for p in posts.values() if p["created_at_ms"] >= cutoff),
+            key=lambda p: p["created_at_ms"], reverse=True,
+        )
+        result["tweets"] = recent[:limit] if limit else recent
+        if error == "page_limit" and not invalid:
+            result["next_page"] = cursor
+        result.pop("error", None)
+        if error or invalid or not verified:
+            result.update(status="error", error=error or ("invalid_post" if invalid else "no_verified_original"))
+        else:
+            result["status"] = "ok"
+        if checkpoint:
+            checkpoint(results)
+        print(f"[public-kol {index}/{len(kols)}] {handle} "
+              f"{result.get('error', 'ok')} posts={len(result['tweets'])}", file=sys.stderr, flush=True)
+        if stop or failures >= 3:
+            break
+    return results
+
+
+def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int) -> list[str]:
+    # Reserve room for the final page number and keep the original link beside its post.
+    budget = TELEGRAM_MESSAGE_LIMIT - 80
+    pages = []
+    lines = []
+    size = 0
+    for block in blocks:
+        title = block["title"]
+        for section in block["sections"]:
+            text = f"## {title}\n{section}" if title else section
+            if len(text) > budget:
+                body, marker, tail = text.partition("\n原帖：")
+                link = marker + tail.split("\n", 1)[0] if marker else ""
+                text = body[:budget - len(link) - 3] + "..." + link
+            if lines and (size + len(text) + 2 > budget or 0 < group_size <= len(lines)):
+                pages.append(lines)
+                lines, size = [], 0
+            size += len(text) + (2 if lines else 0)
+            lines.append(text)
+    if lines:
+        pages.append(lines)
+    return [
+        f"KOL推文 {hours}H | 第{i}/{len(pages)}页 | 本页 {len(items)}\n\n" + "\n\n".join(items)
+        for i, items in enumerate(pages, 1)
+    ]
+
+
+def public_preview_rows(results: list[dict[str, Any]], args: argparse.Namespace) -> list[dict[str, Any]]:
+    # Rank and filter on the original so a translation limit cannot change selection.
+    originals = []
+    for item in results:
+        copies = [dict(t, translation_zh="", _source=t) for t in item["tweets"]]
+        originals.append(dict(item, tweets=copies))
+    rows = telegram_rows(originals, 0, args.include_low_signal)
+    focus = args.telegram_mode == "focus"
+    if focus:
+        rows = [row for row in rows if is_focus_row(row)]
+        rows.sort(key=lambda r: (-row_signal_score(r), -r["tweet"]["created_at_ms"]))
+    seen_ids = set()
+    seen_text = set()
+    counts: dict[str, int] = {}
+    selected = []
+    for row in rows:
+        tweet = row["tweet"]
+        handle = row["handle"]
+        tid = tweet_id(tweet)
+        key = " ".join(normalize_translation_source(tweet["text"]).split())
+        if tid in seen_ids or (len(key) >= 40 and key in seen_text):
+            continue
+        cap = args.telegram_per_kol
+        if focus:
+            cap = min(cap or 3, args.telegram_focus_per_kol or 3, 3)
+        if cap > 0 and counts.get(handle, 0) >= cap:
+            continue
+        seen_ids.add(tid)
+        seen_text.add(key)
+        counts[handle] = counts.get(handle, 0) + 1
+        selected.append(dict(row, tweet=tweet["_source"]))
+        if focus and 0 < args.telegram_focus_limit <= len(selected):
+            break
+    return sorted(selected, key=telegram_row_sort_key)
+
+
+def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> int:
+    now = cn_now()
+    run_id = args.resume_public or f"public-kol-{now:%Y%m%d-%H%M%S-%f}"
+    state_path = STATE_DIR / f"{run_id}.json"
+    previous = []
+    if args.resume_public:
+        state = load_json(state_path, {}, strict=True)
+        if not isinstance(state, dict) or state.get("version") != 1:
+            raise ValueError("missing or invalid public checkpoint")
+        start = parse_cache_timestamp(state.get("as_of"))
+        previous = state.get("results")
+        if (not start or start > now or not isinstance(previous, list)
+                or any(not isinstance(r, dict) or not isinstance(r.get("tweets"), list)
+                       or r.get("status") not in ("ok", "error", "unvisited") for r in previous)
+                or [r.get("handle") for r in previous] != [k["handle"] for k in kols]
+                or state.get("hours") != args.hours or state.get("limit") != args.limit):
+            raise ValueError("checkpoint mismatch: use the same roster, --hours and --limit")
+        now = start
+
+    def checkpoint(results: list[dict[str, Any]]) -> None:
+        save_json(state_path, {
+            "version": 1, "as_of": now.isoformat(), "hours": args.hours,
+            "limit": args.limit, "results": results,
+        })
+
+    print(f"[public-kol] run={run_id} as_of={now.isoformat()}", file=sys.stderr, flush=True)
+    results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous, checkpoint=checkpoint)
+    errors = {r["handle"]: r["error"] for r in results if r["status"] == "error"}
+    pending = [r["handle"] for r in results if r["status"] == "unvisited"]
+    inactive = [r["handle"] for r in results if r["status"] == "ok" and not r["tweets"]]
+    collected = sum(len(row["tweets"]) for row in results)
+    rows = public_preview_rows(results, args)
+    tweets = [row["tweet"] for row in rows]
+    stats = {}
+    if tweets and not args.no_translate:
+        stats = translate_rows(tweets, args.translate_limit, set(), persist=False)
+        checkpoint(results)
+    checked = len(results) - len(pending)
+    active = sum(bool(r["tweets"]) for r in results)
+    header = [
+        f"KOL 公开时间线 {args.hours}H | {'部分结果' if errors or pending else '预览'} | {now:%m-%d %H:%M}",
+        f"已查 {checked}/{len(results)} | 有近期原创 {active} 人 | 收录 {collected} 条",
+    ]
+    if stats:
+        header.append(f"本次翻译 {stats['translated']} | 待翻译 {stats['deferred']} | 失败 {stats['failed']}")
+    if inactive:
+        header.append("已读页面未见近期原创：" + "、".join(inactive))
+    if errors:
+        header.append("未确认或不完整：" + "、".join(f"{h} ({e})" for h, e in errors.items()))
+    if pending:
+        header.append("未检查：" + "、".join(pending))
+    blocks = telegram_kol_blocks(rows, args.telegram_chars, args.telegram_style)
+    displayed = sum(b["count"] for b in blocks)
+    mode = "精华" if args.telegram_mode == "focus" else "完整"
+    header.insert(2, f"{mode}版展示 {displayed} 条 | 来源 FxEmbed")
+    pages = split_message("\n".join(header))
+    pages.extend(public_report_pages(blocks, args.hours, args.telegram_group_size))
+    if not blocks:
+        pages.append("本次没有通过筛选的推文。")
+    report = "\n\n".join(pages) + "\n"
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    path = REPORT_DIR / f"{run_id}-{args.telegram_mode}.md"
+    path.write_text(report, encoding="utf-8")
+    print(json.dumps({"planned": len(results), "checked": checked, "active": active,
+                      "no_recent_visible": len(inactive), "errors": errors, "unvisited": pending,
+                      "run_id": run_id, "tweets": collected, "displayed": displayed,
+                      "translation": stats, "report": str(path)}, ensure_ascii=False))
+    if args.telegram_preview:
+        print(report)
+    return 2 if errors or pending else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hours", type=int, default=24)
-    ap.add_argument("--limit", type=int, default=8, help="max tweets per KOL")
+    ap.add_argument("--limit", type=int, help="max tweets per KOL; public: 0 (window), browser: 8")
     ap.add_argument("--max-kols", type=int, default=0, help="test only: scan first N KOLs")
     ap.add_argument("--handles", default="", help="comma-separated handles for testing, e.g. @OpenAI,@saylor")
     ap.add_argument("--scrolls", type=int, default=6)
@@ -6802,6 +7104,8 @@ def main() -> int:
     ap.add_argument("--send", action="store_true", help="send report to Telegram")
     ap.add_argument("--no-send", action="store_true", help="do not send Telegram after a live scan")
     ap.add_argument("--market-only", action="store_true", help="build only the market overview; never scan KOLs")
+    ap.add_argument("--public-kol", action="store_true", help="local FxEmbed public timeline preview, never send")
+    ap.add_argument("--resume-public", help="public preview run ID; retry only incomplete or unvisited accounts")
     ap.add_argument("--send-once-key", default="", help="explicit idempotency key for Telegram sending")
     ap.add_argument("--no-translate", action="store_true")
     ap.add_argument("--translate-cache", action="store_true", help="translate missing English tweets in cache only")
@@ -6823,6 +7127,21 @@ def main() -> int:
     ap.add_argument("--telegram-preview", action="store_true", help="print Telegram compact format")
     ap.add_argument("--dry-run", action="store_true", help="parse config only")
     args = ap.parse_args()
+    if args.limit is None:
+        args.limit = 0 if args.public_kol else 8
+    if args.resume_public is not None and (
+        not args.public_kol or not re.fullmatch(r"public-kol-\d{8}-\d{6}-\d{6}", args.resume_public)
+    ):
+        ap.error("--resume-public requires --public-kol and its printed run ID")
+    if args.public_kol:
+        if (args.send or args.market_only or args.cache_recent or args.translate_cache or args.cdp_url
+                or args.cloudflare_probe or args.cloudflare_cdp_probe or args.cookie_cdp_url or args.headed):
+            ap.error("--public-kol is a preview only; no send, cache or browser modes")
+        if not 1 <= args.hours <= 168 or not 0 <= args.limit <= 100 or min(
+            args.max_kols, args.translate_limit, args.telegram_group_size, args.telegram_per_kol,
+            args.telegram_focus_per_kol, args.telegram_focus_limit, args.telegram_chars,
+        ) < 0:
+            ap.error("--public-kol requires --hours 1-168, --limit 0-100 and nonnegative limits")
     if args.cookie_cdp_url and not args.cloudflare_cdp_probe:
         ap.error("--cookie-cdp-url requires --cloudflare-cdp-probe")
     if args.cloudflare_probe and args.cloudflare_cdp_probe:
@@ -6841,7 +7160,8 @@ def main() -> int:
         ap.error("Cloudflare CDP probe requires limit 1-8, scrolls 0-6, and bounded waits")
     live_scan_send = not args.no_send and args.cdp_url is None
 
-    load_dotenv(ROOT / ".env")
+    if not args.public_kol:
+        load_dotenv(ROOT / ".env")
     if args.market_only:
         stablecoin_summary = fetch_stablecoin_summary(persist=args.send and not args.no_send)
         if not stablecoin_summary:
@@ -6901,14 +7221,20 @@ def main() -> int:
         print(json.dumps({"cache": str(TWEET_STORE), **stats}, ensure_ascii=False))
         return 0
 
-    kols = apply_handle_aliases(parse_kols(KOLS_FILE))
-    if args.dry_run:
+    kols = parse_kols(KOLS_FILE)
+    if not args.public_kol:
+        kols = apply_handle_aliases(kols)
+    if args.dry_run and not args.public_kol:
         print(json.dumps({"ok": True, "kols": len(kols), "sample": kols[:5]}, ensure_ascii=False, indent=2))
         return 0
     if not kols:
         raise RuntimeError(f"no KOLs found: {KOLS_FILE}")
     if args.handles.strip():
         wanted = {"@" + x.strip().lstrip("@").lower() for x in args.handles.split(",") if x.strip()}
+        if args.public_kol:
+            unknown = wanted - {k["handle"].lower() for k in kols}
+            if unknown:
+                ap.error("unknown public KOLs: " + ", ".join(sorted(unknown)))
         kols = [
             x for x in kols
             if x["handle"].lower() in wanted
@@ -6918,6 +7244,11 @@ def main() -> int:
             raise RuntimeError(f"no matching handles: {args.handles}")
     if args.max_kols > 0:
         kols = kols[:args.max_kols]
+    if args.public_kol:
+        if args.dry_run:
+            print(json.dumps({"ok": True, "kols": len(kols), "source": "FxEmbed"}))
+            return 0
+        return public_kol_preview(kols, args)
     if args.cloudflare_probe or args.cloudflare_cdp_probe:
         if len(kols) > 2:
             ap.error("Cloudflare probes are limited to 2 KOLs")

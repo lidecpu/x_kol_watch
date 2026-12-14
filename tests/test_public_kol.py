@@ -1,0 +1,253 @@
+import datetime as dt
+import io
+import json
+import tempfile
+import unittest
+import urllib.error
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+import x_kol_daily as kol
+
+
+NOW = dt.datetime(2026, 12, 15, 2, tzinfo=kol.CN_TZ)
+KOLS = [{"name": name, "handle": "@" + name} for name in ("Alice", "Bob", "Carol", "Dave")]
+
+
+def post(age=10, author="alice", **extra):
+    stamp = int(NOW.timestamp()) - age
+    tid = str((stamp * 1000 - 1288834974657) << 22)
+    return {
+        "id": tid, "type": "status", "text": "Bitcoin ETF market update.",
+        "author": {"screen_name": author}, "created_timestamp": stamp,
+        **extra,
+    }
+
+
+def page(*rows, cursor=None):
+    return {"code": 200, "results": list(rows), "cursor": {"bottom": cursor}}
+
+
+def error(code):
+    return urllib.error.HTTPError("https://example.org", code, "error", {}, None)
+
+
+class PublicKolTests(unittest.TestCase):
+    def scan(self, responses, count=1, limit=0):
+        with patch.object(kol, "fetch_public_page", side_effect=responses) as fetch, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            results = kol.scan_public_kols(KOLS[:count], NOW, 24, limit)
+        return results, fetch
+
+    def test_own_originals_only_dedup_timestamp_and_pagination(self):
+        first = page(post(), post(), post(20, "Bob"), post(30, replying_to={"id": "1"}),
+                     post(40, reposted_by={"screen_name": "alice"}), post(-20),
+                     post(100, created_timestamp=NOW.timestamp()), cursor="next")
+        second = page(post(15), post(90000))
+        results, fetch = self.scan([first, second])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(results[0]["error"], "invalid_post")
+        self.assertEqual([kol.tweet_id(t) for t in results[0]["tweets"]], [post()["id"], post(15)["id"]])
+
+    def test_partial_fetch_keeps_first_page_and_continues(self):
+        results, fetch = self.scan([page(post(), cursor="x"), error(500), error(404),
+                                    page(post(90000, "Carol"))], 3)
+        self.assertEqual(fetch.call_count, 4)
+        self.assertEqual([r["status"] for r in results], ["error", "error", "ok"])
+        self.assertEqual(len(results[0]["tweets"]), 1)
+        self.assertEqual(results[1]["error"], "http_404")
+        self.assertFalse(results[2]["tweets"])
+
+    def test_ambiguous_empty_invalid_and_repeated_page_never_mean_no_posts(self):
+        for response in (page(), page(post(author="other")), page(post(id="oops")),
+                         {"code": 200, "results": None}, page(post(), cursor="loop")):
+            with self.subTest(response=response):
+                rows, _ = self.scan([response, response])
+                self.assertEqual(rows[0]["status"], "error")
+
+    def test_restriction_stops_and_accounts_remain_unvisited(self):
+        for code in (401, 403, 429):
+            rows, fetch = self.scan([page(post()), error(code)], 4)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual([r["status"] for r in rows], ["ok", "error", "unvisited", "unvisited"])
+
+    def test_individual_404s_do_not_stop_the_roster_but_outage_does(self):
+        for code, expected in ((404, 4), (500, 3)):
+            rows, fetch = self.scan([error(code) for _ in range(expected)], 4)
+            self.assertEqual(fetch.call_count, expected)
+            self.assertEqual(len(rows), 4)
+
+    def test_page_budget_is_not_mistaken_for_complete_history(self):
+        rows, fetch = self.scan([page(post(i), cursor=str(i)) for i in (10, 20, 30, 40, 50)])
+        self.assertEqual(fetch.call_count, 5)
+        self.assertEqual(rows[0]["error"], "page_limit")
+        self.assertEqual(len(rows[0]["tweets"]), 5)
+        with patch.object(kol, "fetch_public_page", return_value=page(post(60))) as fetch, \
+                redirect_stderr(io.StringIO()):
+            resumed = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, previous=rows)
+        fetch.assert_called_once_with("@Alice", "50")
+        self.assertEqual(len(resumed[0]["tweets"]), 6)
+        self.assertNotIn("next_page", resumed[0])
+
+    def test_two_old_posts_cannot_hide_next_page_and_no_default_eight_post_cap(self):
+        rows, fetch = self.scan([page(post(90000), post(100000), cursor="next"),
+                                 page(*(post(i) for i in range(1, 13)))])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(rows[0]["tweets"]), 12)
+        self.assertEqual(rows[0]["status"], "ok")
+
+    def test_broken_timestamps_or_cursor_cannot_prove_inactivity(self):
+        for data in (page(post(90000), post(10, created_timestamp=None)),
+                     page(post(90000)) | {"cursor": "bad"},
+                     page(post(90000)) | {"cursor": {"bottom": 0}}):
+            rows, _ = self.scan([data])
+            self.assertEqual(rows[0]["status"], "error")
+
+    def test_translation_cap_counts_all_remaining_rows(self):
+        rows = [post(i, text=f"Bitcoin ETF daily market update number {i}") for i in range(1, 5)]
+        with patch.object(kol, "translate_source_to_zh", return_value="市场更新"), redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 1, set(), persist=False)
+        self.assertEqual(stats["translated"], 1)
+        self.assertEqual(stats["deferred"], 3)
+
+    def test_unknown_requested_handle_fails_even_with_valid_match(self):
+        with patch.object(kol.sys, "argv", ["kol", "--public-kol", "--dry-run", "--handles", "Alice,Unknown"]), \
+                patch.object(kol, "parse_kols", return_value=KOLS), redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            kol.main()
+
+    def test_limit_keeps_newest_originals_instead_of_pinned_order(self):
+        rows, fetch = self.scan([page(post(600), post(30), post(10), cursor="more")], limit=2)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(rows[0]["error"], "post_limit")
+        self.assertEqual([kol.tweet_id(t) for t in rows[0]["tweets"]], [post(10)["id"], post(30)["id"]])
+
+    def test_public_request_contains_no_credentials_or_account_notes(self):
+        response = io.BytesIO(json.dumps(page(post())).encode())
+        with patch.object(kol.urllib.request, "urlopen", return_value=response) as opened:
+            kol.fetch_public_page("@Alice", "a&b")
+        request = opened.call_args.args[0]
+        self.assertEqual(request.full_url,
+                         "https://api.fxtwitter.com/2/profile/Alice/statuses?with_replies=1&cursor=a%26b")
+        self.assertEqual({k.lower() for k in request.headers}, {"user-agent", "accept"})
+
+    def test_original_link_is_distinct_from_older_citations(self):
+        source = post(text="Bitcoin ETF update https://x.com/other/status/123 https://[bad")
+        tweet = kol.public_post(source, "@Alice", NOW)
+        self.assertEqual(kol.tweet_link_lines(tweet), [
+            "原帖：" + tweet["url"], "引用链接：https://x.com/other/status/123",
+        ])
+
+    def test_cli_preview_preserves_cache_and_never_uses_login(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "kols.txt"
+            path.write_text("# @handle\nAlice | @Alice | news\nBob | @Bob | news\n", encoding="utf-8")
+            output = io.StringIO()
+            with patch.multiple(kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), KOLS_FILE=path, cn_now=lambda: NOW), \
+                    patch.object(kol.sys, "argv", ["kol", "--public-kol", "--telegram-preview"]), \
+                    patch.object(kol, "load_dotenv", side_effect=AssertionError), \
+                    patch.object(kol, "scrape_all", side_effect=AssertionError), \
+                    patch.object(kol, "update_tweet_store", side_effect=AssertionError), \
+                    patch.object(kol, "update_kol_status", side_effect=AssertionError), \
+                    patch.object(kol, "telegram_send_chunk", side_effect=AssertionError), \
+                    patch.object(kol, "translate_source_to_zh", return_value="比特币 ETF 市场最新动态。"), \
+                    patch.object(kol, "fetch_public_page", side_effect=[page(post()), error(404)]), \
+                    patch.object(kol.time, "sleep"), redirect_stdout(output), redirect_stderr(io.StringIO()):
+                self.assertEqual(kol.main(), 2)
+            text = output.getvalue()
+            self.assertIn("比特币 ETF", text)
+            self.assertIn("@Bob", text)
+            self.assertNotIn("市场全景", text)
+            report = next(Path(root).glob("public-kol-*.md")).read_text(encoding="utf-8")
+            self.assertIn("部分", report)
+            self.assertIn("https://x.com/Alice/status/", report)
+            self.assertEqual(len(list(Path(root).glob("public-kol-*.json"))), 1)
+
+    def test_interrupted_run_resumes_only_incomplete_handles_in_original_window(self):
+        with tempfile.TemporaryDirectory() as root, \
+                patch.multiple(kol, STATE_DIR=Path(root), REPORT_DIR=Path(root)), \
+                patch.object(kol, "parse_kols", return_value=KOLS[:3]), \
+                patch.object(kol, "cn_now", return_value=NOW) as clock, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            argv = ["kol", "--public-kol", "--no-translate"]
+            with patch.object(kol.sys, "argv", argv), patch.object(kol, "fetch_public_page", side_effect=[
+                page(post()), page(post(15, "Bob"), cursor="x"), error(500), KeyboardInterrupt(),
+            ]), self.assertRaises(KeyboardInterrupt):
+                kol.main()
+            checkpoint = next(Path(root).glob("public-kol-*.json"))
+            clock.return_value = NOW + dt.timedelta(minutes=10)
+            with patch.object(kol.sys, "argv", argv + ["--resume-public", checkpoint.stem]), \
+                    patch.object(kol, "fetch_public_page", side_effect=[
+                        page(post(30, "Bob"), post(-60, "Bob")), page(post(7, "Carol")),
+                    ]) as fetch:
+                self.assertEqual(kol.main(), 0)
+            self.assertEqual([c.args[0] for c in fetch.call_args_list], ["@Bob", "@Carol"])
+            data = json.loads(checkpoint.read_text(encoding="utf-8"))
+            self.assertEqual([len(r["tweets"]) for r in data["results"]], [1, 2, 1])
+            self.assertNotIn(post(-60)["id"], str(data))
+
+    def test_preview_splits_by_length_not_only_count(self):
+        sections = [{"title": "", "sections": [str(i) + "a" * 1500], "count": 1} for i in range(7)]
+        pages = kol.public_report_pages(sections, 24, 20)
+        self.assertEqual(len(pages), 4)
+        self.assertTrue(all(len(p) <= kol.TELEGRAM_MESSAGE_LIMIT for p in pages))
+        self.assertEqual(sum(kol.telegram_report_row_count(p) for p in pages), 7)
+
+    def test_focus_deduplicates_cross_author_copy_and_limits_before_translation(self):
+        shared = "Bitcoin ETF market news: institutions announce a new custody arrangement."
+        rows = [
+            {"name": "Alice", "handle": "@Alice", "tweets": [
+                kol.public_post(post(i, text=f"BTC ETF daily report on market activity number {i}."), "@Alice", NOW)
+                for i in range(1, 6)
+            ]},
+            {"name": "Bob", "handle": "@Bob", "tweets": [
+                kol.public_post(post(10, "bob", text=shared), "@Bob", NOW),
+                kol.public_post(post(11, "bob", text="gm"), "@Bob", NOW),
+            ]},
+            {"name": "Carol", "handle": "@Carol", "tweets": [
+                kol.public_post(post(12, "carol", text=shared), "@Carol", NOW),
+            ]},
+        ]
+        args = kol.argparse.Namespace(telegram_mode="focus", telegram_per_kol=0, include_low_signal=False,
+                                      telegram_focus_per_kol=6, telegram_focus_limit=0)
+        selected = kol.public_preview_rows(rows, args)
+        self.assertEqual(len(selected), 4)
+        self.assertEqual(sum(r["handle"] == "@Alice" for r in selected), 3)
+        self.assertEqual(sum(r["tweet"]["text"] == shared for r in selected), 1)
+
+    def test_changed_roster_refuses_resume_before_any_requests(self):
+        with tempfile.TemporaryDirectory() as root, \
+                patch.multiple(kol, STATE_DIR=Path(root), REPORT_DIR=Path(root)), \
+                patch.object(kol, "parse_kols", return_value=KOLS[1:]), \
+                patch.object(kol, "fetch_public_page", side_effect=AssertionError):
+            run_id = "public-kol-20261215-020000-000000"
+            kol.save_json(Path(root) / (run_id + ".json"), {
+                "version": 1, "as_of": NOW.isoformat(), "hours": 24, "limit": 0, "results": KOLS,
+            })
+            with patch.object(kol.sys, "argv", ["kol", "--public-kol", "--resume-public", run_id]), \
+                    self.assertRaisesRegex(ValueError, "mismatch"):
+                kol.main()
+
+    def test_oversized_section_preserves_original_link(self):
+        link = "原帖：https://x.com/Alice/status/12345"
+        blocks = [{"title": "", "sections": ["x" * 5000 + "\n" + link], "count": 1}]
+        page_text = kol.public_report_pages(blocks, 24, 0)[0]
+        self.assertLessEqual(len(page_text), kol.TELEGRAM_MESSAGE_LIMIT)
+        self.assertTrue(page_text.endswith(link))
+
+    def test_public_mode_cannot_send_or_run_browser(self):
+        for flag in ("--send", "--market-only", "--cloudflare-probe", "--headed"):
+            with patch.object(kol.sys, "argv", ["kol", "--public-kol", flag]), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                kol.main()
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_dry_run_filters_without_network_or_credentials(self):
+        output = io.StringIO()
+        with patch.object(kol.sys, "argv", ["kol", "--public-kol", "--dry-run", "--max-kols", "1"]), \
+                patch.object(kol, "parse_kols", return_value=KOLS), \
+                patch.object(kol, "load_dotenv", side_effect=AssertionError), \
+                patch.object(kol, "fetch_public_page", side_effect=AssertionError), redirect_stdout(output):
+            self.assertEqual(kol.main(), 0)
+        self.assertEqual(json.loads(output.getvalue())["kols"], 1)
