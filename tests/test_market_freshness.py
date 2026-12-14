@@ -771,49 +771,66 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
         self.assertIn("来源 ethereum.org | 本次观测", summary)
         self.assertNotIn("观测值自", summary)
 
-    def test_liquidation_report_shows_every_level_on_each_side(self):
+    def test_liquidation_report_shows_three_dominant_bars_per_side(self):
         snapshot = market.normalize_hyperliquid_liquidation({
-            "current_price": 50000,
+            "current_price": 46767,
             "long_points": [
-                {"price": 49000, "intensity": 500},
-                {"price": 48000, "intensity": 600},
-                {"price": 45000, "intensity": 800},
-                {"price": 44000, "intensity": 100},
-                {"price": 43000, "intensity": 300},
-                {"price": 41000, "intensity": 200},
+                {"price": 33604.12, "intensity": 1479.59},
+                {"price": 34643.91, "intensity": 600},
+                {"price": 42947.60, "intensity": 761.26},
+                {"price": 44755.59, "intensity": 850},
+                {"price": 45207.47, "intensity": 400},
             ],
             "short_points": [
-                {"price": 51000, "intensity": 100},
-                {"price": 55000, "intensity": 90},
-                {"price": 56000, "intensity": 700},
-                {"price": 57000, "intensity": 800},
-                {"price": 58000, "intensity": 900},
+                {"price": 56188.12, "intensity": 1119.22},
+                {"price": 56492.13, "intensity": 1581.90},
+                {"price": 57364.31, "intensity": 1107.83},
+                {"price": 89809.81, "intensity": 937.69},
             ],
         })
         summary = self._summary(self._volume(), fetch_coinglass_snapshot=lambda: snapshot)
         levels = [line.split("（")[0] for line in summary.splitlines() if line.startswith(("多头 ", "空头 "))]
         self.assertEqual(levels, [
-            "多头 $49,000", "多头 $48,000", "多头 $45,000", "多头 $44,000", "多头 $43,000", "多头 $41,000",
-            "空头 $51,000", "空头 $55,000", "空头 $56,000", "空头 $57,000", "空头 $58,000",
+            "多头 $44,756", "多头 $42,948", "多头 $33,604",
+            "空头 $56,188", "空头 $56,492", "空头 $57,364",
         ])
-        self.assertIn("空头 $58,000（+16.00%｜强度 900 BTC）", summary)
+        self.assertIn("多头 $42,948（-8.17%｜强度 761 BTC）", summary)
 
-    def test_liquidation_preserves_distinct_prices_and_small_intensities(self):
+    def test_liquidation_peak_threshold_uses_unrounded_height_across_both_sides(self):
+        snapshot = market.normalize_hyperliquid_liquidation({
+            "current_price": 50000,
+            "long_points": [{"price": 49000, "intensity": 1000}],
+            "short_points": [
+                {"price": 51000, "intensity": 399.99},
+                {"price": 80000, "intensity": 400},
+            ],
+        })
+        self.assertEqual(market.liquidation_peak_lines(snapshot), [
+            "多头 $49,000（-2.00%｜强度 1,000 BTC）",
+            "空头 $80,000（+60.00%｜强度 400 BTC）",
+        ])
+
+    def test_liquidation_does_not_pad_the_weaker_side(self):
         points = [
             {"price": 49000.1, "intensity": 0.125},
-            {"price": 49000.2, "intensity": 400},
+            {"price": 49000.7, "intensity": 400.8},
             {"price": 44000, "intensity": 0},
             {"price": 43000, "intensity": None},
             {"price": float("nan"), "intensity": 100},
             {"price": 51000, "intensity": 1000},
         ]
-        levels = market.select_liquidation_levels(points, 50000, "long")
-        self.assertEqual([market.liquidation_level_text(level) for level in levels], [
-            "$49,000.2（-2.00%｜强度 400 BTC）",
-            "$49,000.1（-2.00%｜强度 0.125 BTC）",
-        ])
+        snapshot = market.normalize_hyperliquid_liquidation({
+            "current_price": 50000, "long_points": points,
+            "short_points": [{"price": 51000, "intensity": 20}],
+        })
+        summary = self._summary(self._volume(), fetch_coinglass_snapshot=lambda: snapshot)
+        self.assertIn("多头 $49,001（-2.00%｜强度 401 BTC）", summary)
+        self.assertEqual(summary.count("多头 $"), 1)
+        self.assertNotIn("空头 $", summary)
+        self.assertNotIn("清算价 暂不可用", summary)
+        self.assertNotIn("Hyperliquid清算价", summary.partition("本次未取得：")[2])
 
-    def test_telegram_chunks_preserve_all_liquidation_lines(self):
+    def test_dense_chart_keeps_six_strongest_bars_in_one_message(self):
         snapshot = market.normalize_hyperliquid_liquidation({
             "current_price": 50000,
             "long_points": [{"price": 50000 - i, "intensity": i} for i in range(1, 151)],
@@ -821,16 +838,13 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
         })
         summary = self._summary(self._volume(), fetch_coinglass_snapshot=lambda: snapshot)
         chunks = market.telegram_report_chunks([market.build_market_report(24, summary)])
-        self.assertGreater(len(chunks), 1)
-        self.assertTrue(all(len(chunk["text"]) <= market.TELEGRAM_MESSAGE_LIMIT for chunk in chunks))
-        lines = [line for chunk in chunks for line in chunk["text"].splitlines()
+        self.assertEqual(len(chunks), 1)
+        lines = [line for line in chunks[0]["text"].splitlines()
                  if line.startswith(("多头 ", "空头 "))]
-        self.assertEqual(len(lines), 300)
-        for i in range(1, 151):
-            self.assertTrue(lines[i-1].startswith(f"多头 ${50000-i:,}（"))
-            self.assertTrue(lines[149+i].startswith(f"空头 ${50000+i:,}（"))
-            self.assertTrue(lines[i-1].endswith(f"强度 {i} BTC）"))
-            self.assertTrue(lines[149+i].endswith(f"强度 {i} BTC）"))
+        self.assertEqual([line.split("（")[0] for line in lines], [
+            "多头 $49,852", "多头 $49,851", "多头 $49,850",
+            "空头 $50,148", "空头 $50,149", "空头 $50,150",
+        ])
 
     def test_partial_hyperliquid_snapshot_marks_ratio_unavailable(self):
         snapshot = {

@@ -1838,10 +1838,24 @@ def compact_usd_price(value: float) -> str:
     return f"${value:,.0f}" if value >= 100 else f"${value:,.4f}".rstrip("0").rstrip(".")
 
 
-def liquidation_level_text(level: dict[str, Any]) -> str:
-    price = f"{float(level['price']):,}".removesuffix(".0")
-    intensity = f"{float(level['intensity']):,}".removesuffix(".0")
-    return f"${price}（{float(level['distance_percent']):+.2f}%｜强度 {intensity} BTC）"
+def liquidation_peak_lines(snapshot: dict[str, Any]) -> list[str]:
+    longs = snapshot.get("long_levels")
+    shorts = snapshot.get("short_levels")
+    if not longs or not shorts:
+        return []
+
+    # Both sides share the chart scale, but compete for report slots separately.
+    threshold = max(p["intensity"] for p in longs + shorts) * 0.4
+    lines = []
+    for side, levels in (("多头", longs), ("空头", shorts)):
+        large = (p for p in levels if p["intensity"] >= threshold)
+        peaks = sorted(large, key=lambda p: -p["intensity"])[:3]
+        for peak in sorted(peaks, key=lambda p: abs(p["distance_percent"])):
+            distance = peak["distance_percent"]
+            size = peak["intensity"]
+            strength = f"{size:,.0f}" if size >= 1 else f"{size:.3g}"
+            lines.append(f"{side} {compact_usd_price(peak['price'])}（{distance:+.2f}%｜强度 {strength} BTC）")
+    return lines
 
 
 def signed_yi(value: float) -> str:
@@ -2204,17 +2218,8 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         ])
     if hyperliquid_liquidation:
         liquidation_heading = "Hyperliquid清算价（BTC）"
-        long_lines = [
-            f"多头 {liquidation_level_text(level)}"
-            for level in hyperliquid_liquidation.get("long_levels", [])
-            if isinstance(level, dict)
-        ]
-        short_lines = [
-            f"空头 {liquidation_level_text(level)}"
-            for level in hyperliquid_liquidation.get("short_levels", [])
-            if isinstance(level, dict)
-        ]
-        if long_lines and short_lines:
+        peak_lines = liquidation_peak_lines(hyperliquid_liquidation)
+        if peak_lines:
             captured_at = parse_cache_timestamp(hyperliquid_liquidation.get("_captured_at"))
             if captured_at is not None:
                 liquidation_heading = (
@@ -2224,8 +2229,7 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             liquidation_lines = [
                 liquidation_heading,
                 f"现价 {compact_usd_price(float(hyperliquid_liquidation['current_price']))}",
-                *long_lines,
-                *short_lines,
+                *peak_lines,
             ]
         else:
             liquidation_lines = [liquidation_heading, "清算价 暂不可用"]
