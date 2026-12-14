@@ -6851,27 +6851,39 @@ def scan_public_kols(
         saved.get(k["handle"], dict(name=k["name"], handle=k["handle"], status="unvisited", tweets=[]))
         for k in kols
     ]
-    stopped = public_scan_pass(results, now, hours, limit, checkpoint, retrying=False)
-    if retry and not stopped:
-        eligible = [r for r in results if r.get("error") in PUBLIC_RETRY_ERRORS]
-        if eligible:
-            print(f"[public-retry] pending={len(eligible)}", file=sys.stderr, flush=True)
+    stopped = public_scan_pass(results, now, hours, limit, checkpoint)
+    if stopped or not retry:
+        return results
+    eligible = [r for r in results if r.get("error") in PUBLIC_RETRY_ERRORS]
+    if eligible:
+        print(f"[public-retry] pending={len(eligible)}", file=sys.stderr, flush=True)
+        time.sleep(30)
+        stopped = public_scan_pass(results, now, hours, limit, checkpoint, retrying=True)
+        # A profile 404 prevented even attempting the second timeline request.
+        profile_misses = {
+            r["handle"] for r in eligible
+            if r.get("error_stage") == "profile" and r.get("error") == "http_404"
+        }
+        if profile_misses and not stopped:
+            print(f"[public-retry] profile_404={len(profile_misses)}", file=sys.stderr, flush=True)
             time.sleep(30)
-            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True)
-            recovered = sum(r["status"] == "ok" for r in eligible)
-            print(f"[public-retry] recovered={recovered}/{len(eligible)}", file=sys.stderr, flush=True)
+            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True, only=profile_misses)
+        recovered = sum(r["status"] == "ok" for r in eligible)
+        print(f"[public-retry] recovered={recovered}/{len(eligible)}", file=sys.stderr, flush=True)
     return results
 
 
 PUBLIC_RETRY_ERRORS = {
     "http_404", "http_500", "http_502", "http_503", "http_504", "page_limit",
+    "cursor_loop", "no_progress",
     "TimeoutError", "URLError", "ConnectionResetError", "IncompleteRead", "RemoteDisconnected",
 }
 
 
 def public_scan_pass(
     results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
-    checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool,
+    checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool = False,
+    only: set[str] | None = None,
 ) -> bool:
     """Return True if access restrictions or a service outage halted the pass."""
     cutoff = (now.timestamp() - hours * 3600) * 1000
@@ -6880,9 +6892,13 @@ def public_scan_pass(
         if result["status"] == "ok" or (retrying and result.get("error") not in PUBLIC_RETRY_ERRORS):
             continue
         handle = result["handle"]
+        if only is not None and handle not in only:
+            continue
         cursor = result.pop("next_page", "")
         cursors = {cursor} if cursor else set()
         posts = {tweet_id(p): p for p in result["tweets"]}
+        seen = set()
+        stalled = 0
         verified = bool(cursor and posts)
         invalid = False
         stop = False
@@ -6925,6 +6941,7 @@ def public_scan_pass(
                 result["pages_read"] += 1
                 failures = 0
                 page_times = []
+                seen_before = len(seen)
                 for row in data["results"]:
                     if not isinstance(row, dict) or row.get("type") != "status":
                         invalid = True
@@ -6950,11 +6967,13 @@ def public_scan_pass(
                     # Replies help locate the window boundary, never include them as originals.
                     post = public_post(row, handle, now, include_replies=True)
                     if post:
-                        page_times.append(post["created_at_ms"])
+                        key = tweet_id(post)
+                        # Reposted conversation context can repeat across pages.
+                        page_times.append(post["created_at_ms"] if key not in seen else None)
+                        seen.add(key)
                         if row.get("replying_to"):
                             continue
                         verified = True
-                        key = tweet_id(post)
                         if key not in posts or posts[key]["text"] != post["text"]:
                             posts[key] = post
                     elif row.get("text") and not row.get("replying_to"):
@@ -6971,14 +6990,34 @@ def public_scan_pass(
                 if limit and (count > limit or count == limit and cursor):
                     error = "post_limit"
                     break
-                if not cursor:
+                # Replies may be grouped out of order. Require three distinct, newly
+                # verified items at the tail, not strictly descending timestamps.
+                past_window = len(page_times) >= 3 and all(
+                    t is not None and t < cutoff for t in page_times[-3:]
+                )
+                if not cursor or past_window:
+                    # Confirm an apparently empty window after a 404 within the same page budget.
+                    if (stage == "timeline_by_id" and result.get("error") == "http_404"
+                            and verified and not invalid and not count):
+                        stage = "confirm_empty"
+                        cursor = ""
+                        cursors.clear()
+                        seen.clear()
+                        stalled = 0
+                        verified = False
+                        time.sleep(2)
+                        continue
+                    break
+                if stage == "confirm_empty":
+                    error = "unconfirmed_window"
                     break
                 if cursor in cursors:
                     error = "cursor_loop"
                     break
                 cursors.add(cursor)
-                # Do not use scattered old posts or a pin as a timeline boundary.
-                if len(page_times) >= 3 and cutoff > page_times[-3] > page_times[-2] > page_times[-1]:
+                stalled = stalled + 1 if page_times and len(seen) == seen_before else 0
+                if stalled >= 2:
+                    error = "no_progress"
                     break
             else:
                 error = "page_limit"
@@ -6995,16 +7034,18 @@ def public_scan_pass(
             key=lambda p: p["created_at_ms"], reverse=True,
         )
         result["tweets"] = recent[:limit] if limit else recent
-        if cursor and error in PUBLIC_RETRY_ERRORS and not invalid:
+        if cursor and error in PUBLIC_RETRY_ERRORS and error not in ("cursor_loop", "no_progress") and not invalid:
             result["next_page"] = cursor
         result.pop("error", None)
+        result.pop("error_stage", None)
         if error or invalid or not verified:
-            result.update(status="error", error=error or ("invalid_post" if invalid else "no_verified_original"))
+            result.update(status="error", error_stage=stage,
+                          error=error or ("invalid_post" if invalid else "no_verified_original"))
         else:
             result["status"] = "ok"
         if checkpoint:
             checkpoint(results)
-        label = "public-recheck" if retrying else "public-kol"
+        label = "public-profile-recheck" if only is not None else "public-recheck" if retrying else "public-kol"
         print(f"[{label} {index}/{len(results)}] {handle} "
               f"{result.get('error', 'ok')} posts={len(result['tweets'])} stage={stage} page={page_number + 1}",
               file=sys.stderr, flush=True)
@@ -7105,6 +7146,7 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous,
                                checkpoint=checkpoint, retry=args.public_retry)
     errors = {r["handle"]: r["error"] for r in results if r["status"] == "error"}
+    stages = {r["handle"]: r["error_stage"] for r in results if r.get("error_stage")}
     pending = [r["handle"] for r in results if r["status"] == "unvisited"]
     inactive = [r["handle"] for r in results if r["status"] == "ok" and not r["tweets"]]
     collected = sum(len(row["tweets"]) for row in results)
@@ -7125,7 +7167,9 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     if inactive:
         header.append("已读页面未见近期原创：" + "、".join(inactive))
     if errors:
-        header.append("未确认或不完整：" + "、".join(f"{h} ({e})" for h, e in errors.items()))
+        header.append("未确认或不完整：" + "、".join(
+            f"{h} ({'资料' if stages.get(h) == 'profile' else '时间线'} {e})" for h, e in errors.items()
+        ))
     if pending:
         header.append("未检查：" + "、".join(pending))
     blocks = telegram_kol_blocks(rows, args.telegram_chars, args.telegram_style)
@@ -7141,7 +7185,8 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     path = REPORT_DIR / f"{run_id}-{args.telegram_mode}.md"
     path.write_text(report, encoding="utf-8")
     print(json.dumps({"planned": len(results), "checked": checked, "active": active,
-                      "no_recent_visible": len(inactive), "errors": errors, "unvisited": pending,
+                      "no_recent_visible": len(inactive), "errors": errors, "error_stages": stages,
+                      "unvisited": pending,
                       "run_id": run_id, "tweets": collected, "displayed": displayed,
                       "translation": stats, "report": str(path)}, ensure_ascii=False))
     if args.telegram_preview:

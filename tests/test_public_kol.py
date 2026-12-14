@@ -156,6 +156,93 @@ class PublicKolTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "ok")
         self.assertEqual([kol.tweet_id(t) for t in rows[0]["tweets"]], [post(10)["id"]])
 
+    def test_old_tail_with_reordered_replies_does_not_waste_pages(self):
+        tail = [post(i, replying_to={"id": "99"}) for i in (183000, 186000, 185900)]
+        rows, fetch = self.scan([page(post(), *tail, cursor="more")])
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(len(rows[0]["tweets"]), 1)
+
+    def test_distinct_old_tail_takes_precedence_over_repeated_cursor(self):
+        rows, fetch = self.scan([page(post(), cursor="same"),
+                                 page(post(91000), post(90000), post(93000), cursor="same")])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(rows[0]["status"], "ok")
+
+    def test_repeated_stale_items_never_look_like_a_window_boundary(self):
+        old = post(91000)
+        rows, fetch = self.scan([page(post(), old, old, old, cursor="a"),
+                                 page(post(30), post(91001), post(91002), old, cursor="b"),
+                                 page(post(60))])
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(len(rows[0]["tweets"]), 3)
+
+    def test_loop_gets_one_delayed_recheck_without_reusing_stuck_cursor(self):
+        with patch.object(kol, "fetch_public_page", side_effect=[
+            page(post(), cursor="same"), page(post(), cursor="same"),
+            page(post(20), cursor="different"), page(post(30)),
+        ]) as fetch, patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            result = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, retry=True)[0]
+        self.assertEqual([c.args[1] for c in fetch.call_args_list], ["", "same", "", "different"])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["tweets"]), 3)
+
+    def test_different_cursors_without_new_records_do_not_spin(self):
+        rows, fetch = self.scan([page(post(), cursor=c) for c in ("a", "b", "c")])
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(rows[0]["error"], "no_progress")
+        self.assertNotIn("next_page", rows[0])
+
+    def test_profile_404_recheck_is_delayed_bounded_and_only_for_that_stage(self):
+        profile = {"code": 200, "user": {"id": "123", "screen_name": "Alice", "protected": False}}
+        original = post() | {"author": {"screen_name": "Alice", "id": "123"}}
+        for answer, outcome in ((profile, "ok"), (error(404), "error"), (error(429), "error")):
+            with self.subTest(outcome=outcome), patch.object(kol.time, "sleep") as sleep, \
+                    patch.object(kol, "fetch_public_profile", side_effect=[error(404), answer]) as lookup, \
+                    patch.object(kol, "fetch_public_page", side_effect=[error(404), page(original)]) as fetch, \
+                    redirect_stderr(io.StringIO()):
+                result = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, retry=True)[0]
+            self.assertEqual(result["status"], outcome)
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(fetch.call_count, 2 if outcome == "ok" else 1)
+            self.assertGreaterEqual(sum(c.args[0] for c in sleep.call_args_list), 60)
+            if outcome == "error":
+                self.assertEqual(result["error_stage"], "profile")
+
+    def test_profile_recheck_stops_on_access_denial(self):
+        with patch.object(kol, "fetch_public_page", side_effect=[error(404), error(404)]), \
+                patch.object(kol, "fetch_public_profile", side_effect=[error(404), error(403)]) as lookup, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(KOLS[:2], NOW, 24, 0, retry=True)
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual([r["error"] for r in rows], ["http_404", "http_403"])
+
+    def test_empty_recovery_checks_first_page_once_without_rescanning_normal_inactive(self):
+        profile = {"code": 200, "user": {"id": "123", "screen_name": "Alice", "protected": False}}
+        author = {"screen_name": "Alice", "id": "123"}
+        older = post(90000) | {"author": author}
+        recent = post(60) | {"author": author}
+        with patch.object(kol, "fetch_public_page", side_effect=[
+            error(404), page(post(90000, "Bob")), page(older), page(recent, older),
+        ]) as fetch, patch.object(kol, "fetch_public_profile", return_value=profile), \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            results = kol.scan_public_kols(KOLS[:2], NOW, 24, 0, retry=True)
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["@Alice", "@Bob", "@id:123", "@id:123"])
+        self.assertEqual(len(results[0]["tweets"]), 1)
+        self.assertEqual(results[0]["status"], "ok")
+        self.assertEqual(results[1]["tweets"], [])
+
+    def test_empty_recovery_stays_uncertain_when_recheck_fails(self):
+        profile = {"code": 200, "user": {"id": "123", "screen_name": "Alice", "protected": False}}
+        older = post(90000) | {"author": {"screen_name": "Alice", "id": "123"}}
+        with patch.object(kol, "fetch_public_page", side_effect=[error(404), page(older), error(404)]) as fetch, \
+                patch.object(kol, "fetch_public_profile", return_value=profile), \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            result = kol.scan_public_kols(KOLS[:1], NOW, 24, 0, retry=True)[0]
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error_stage"], "confirm_empty")
+
     def test_wrong_author_or_invalid_reply_dates_cannot_end_pagination(self):
         replies = [post(90000, replying_to={"id": "99"}), post(90010, replying_to={"id": "99"}),
                    post(90020, "Other", replying_to={"id": "99"}),
