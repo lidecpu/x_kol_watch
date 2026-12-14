@@ -655,18 +655,76 @@ class GlobalVolumeTests(unittest.TestCase):
             self.assertIsNone(result["btc_dominance"])
 
 
+class MarketInputsTests(unittest.TestCase):
+    def test_exchange_coverage_changes_even_when_counts_match(self):
+        row = {"id": "a", "trade_volume_24h_btc": "250", "open_interest_btc": 80}
+        with patch.object(market, "fetch_market_json", side_effect=[
+            [row, row, {"id": "missing"}], [row | {"id": "b"}],
+        ]):
+            first = market.fetch_derivatives_volume()
+            second = market.fetch_derivatives_volume()
+        self.assertEqual(first["volume"], 250)
+        self.assertEqual(first["open_interest_count"], 1)
+        self.assertNotEqual(first["scope"], second["scope"])
+
+    def test_funding_only_uses_fresh_binance_usdt_perpetuals(self):
+        ticker = {"exchange_id": "binance_futures", "symbol": "BTCUSDT",
+                  "contract_type": "perpetual", "last_traded_at": market.cn_now().timestamp(),
+                  "funding_rate": -0.00125}
+        with patch.object(market, "fetch_market_json", return_value=[
+            ticker, ticker | {"symbol": "ETHUSDT", "last_traded_at": 1},
+            ticker | {"symbol": "ETHUSDC"}, ticker | {"symbol": "ETHUSDT", "exchange_id": "other"},
+        ]):
+            self.assertEqual(market.fetch_funding_rates(), {"BTC": -0.00125})
+
+    def test_stablecoin_failures_are_independent_in_both_directions(self):
+        now = market.cn_now().timestamp() * 1000
+        valid = {"total_volumes": [[now, 125], [now - 86400000, 100]]}
+        for responses, symbol in (([valid, TimeoutError()], "USDT"), ([{}, valid], "USDC")):
+            with patch.object(market, "fetch_market_json", side_effect=responses):
+                self.assertEqual(market.fetch_stablecoin_volumes(), {
+                    symbol: {"current": 125, "delta": 25, "percent": 25},
+                })
+
+    def test_missing_24h_anchor_does_not_produce_zero_change(self):
+        now = market.cn_now().timestamp() * 1000
+        with patch.object(market, "fetch_market_json", side_effect=[
+            {"total_volumes": [[now, 123]]},
+            {"total_volumes": [[now - 86400000, 80], [now - 172800000, 70]]},
+        ]):
+            self.assertEqual(market.fetch_stablecoin_volumes(), {"USDT": {"current": 123}})
+
+    def test_price_freshness_is_checked_per_asset(self):
+        now = market.cn_now().timestamp()
+        item = {"usd": 50000, "usd_24h_change": -2, "last_updated_at": now}
+        with patch.object(market, "fetch_market_json", return_value={
+            "bitcoin": item, "ethereum": item | {"last_updated_at": now - 7200},
+        }):
+            self.assertEqual(market.fetch_spot_prices(), {"BTC": {"price": 50000, "percent": -2}})
+
+    def test_derivatives_only_compare_same_source_near_24_hours(self):
+        now = market.cn_now()
+        with tempfile.TemporaryDirectory() as root, patch.object(market, "MARKET_STATE", Path(root) / "m.json"):
+            market.save_derivatives_snapshot(now - dt.timedelta(days=1), 100, "cg")
+            market.save_derivatives_snapshot(now - dt.timedelta(hours=2), 500, "cg")
+            self.assertEqual(market.previous_derivatives_volume(now, "cg"), 100)
+            self.assertIsNone(market.previous_derivatives_volume(now, "other"))
+            self.assertIsNone(market.previous_derivatives_volume(now + dt.timedelta(hours=1), "cg"))
+
+
 class GlobalVolumeRenderingTests(unittest.TestCase):
     def _summary(self, global_volume, dex_volume=None, **overrides):
         dex_volume = dex_volume or {
             "current": 1e10, "delta": 2e9, "percent": 25.0,
         }
         replacements = dict(
-            previous_derivatives_volume=lambda _: None,
-            previous_eth_staking_total=lambda _: None,
+            previous_derivatives_volume=lambda *_: None,
+            fetch_spot_prices=lambda: {},
+            fetch_funding_rates=lambda: {},
             fetch_dex_volume=lambda: dex_volume,
             fetch_global_volume=lambda: global_volume,
             fetch_chain_activity=lambda: {},
-            fetch_derivatives_volume=lambda: 1e11,
+            fetch_derivatives_volume=lambda: {},
             fetch_eth_staking_metrics=lambda: {},
             fetch_us_treasury_debt=lambda: {},
             fetch_us_treasury_yields=lambda: {},
@@ -686,9 +744,16 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
         with patch.multiple(market, **replacements):
             return market.fetch_stablecoin_summary()
 
-    def test_derivatives_change_is_labeled_as_a_daily_snapshot_comparison(self):
-        summary = self._summary(self._volume(), previous_derivatives_volume=lambda _: 8e10)
-        self.assertIn("全网 1000.00亿 | 较上一日快照 +200.00亿（+25.00%）", summary)
+    def test_derivatives_prefer_coinglass_and_keep_market_scope(self):
+        summary = self._summary(
+            self._volume(), previous_derivatives_volume=lambda *_: 8e10,
+            fetch_coinglass_snapshot=lambda: {"market_structure": {
+                "derivatives_volume": 1e11, "open_interest": 5e10, "liquidations": 2e8,
+            }},
+        )
+        self.assertIn("全网成交 1000.00亿 | 24H +25.00%", summary)
+        self.assertIn("持仓 500.00亿", summary)
+        self.assertIn("24H爆仓 2.00亿", summary)
 
     def _volume(self):
         return {
@@ -743,8 +808,9 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
         self.assertIn("CEX估算 1100.00亿", summary)
 
     def test_staking_unchanged_warning_reaches_report_without_inventing_source_date(self):
-        metrics = {"total": 43948738.0, "percent": 35.0, "apr": 2.5}
         now = dt.datetime(2026, 11, 2, 12, 0, tzinfo=market.CN_TZ)
+        metrics = {"total": 43900000, "percent": 35.0, "apr": 2.5,
+                   "source_updated_at": now - dt.timedelta(hours=3)}
         state = {"eth_staking_freshness": metrics | {
             "unchanged_since": "2026-10-16T12:00:00+08:00",
         }}
@@ -755,20 +821,20 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
                 load_json=lambda *_: state,
                 save_eth_staking_snapshot=market.save_eth_staking_snapshot,
             )
-        self.assertIn("质押量 4394.87万枚", summary)
-        self.assertIn("来源 ethereum.org | 本次观测 11-02 12:00", summary)
+        self.assertIn("质押量约 4390万枚", summary)
+        self.assertIn("Validator Queue 11-02 09:00", summary)
         self.assertIn("观测值自 10-16 未变", summary)
         self.assertNotIn("数据截至 11-02", summary)
 
-    def test_new_staking_observation_discloses_local_observation_time(self):
-        metrics = {"total": 43948738.0, "percent": 35.0, "apr": 2.5}
+    def test_new_staking_observation_discloses_source_update_time(self):
+        metrics = {"total": 43900000, "percent": 35.0, "apr": 2.5, "source_updated_at": market.cn_now()}
         summary = self._summary(
             self._volume(),
             fetch_eth_staking_metrics=lambda: metrics,
             load_json=lambda *_: {},
             save_eth_staking_snapshot=market.save_eth_staking_snapshot,
         )
-        self.assertIn("来源 ethereum.org | 本次观测", summary)
+        self.assertIn("Validator Queue", summary)
         self.assertNotIn("观测值自", summary)
 
     def test_liquidation_report_shows_three_dominant_bars_per_side(self):
@@ -940,7 +1006,7 @@ class GlobalVolumeRenderingTests(unittest.TestCase):
 
 class MarketSeparatorTests(unittest.TestCase):
     def test_live_and_cached_reports_use_short_separators(self):
-        self.assertEqual(market.TELEGRAM_SECTION_SEPARATOR, "━" * 40)
+        self.assertEqual(market.TELEGRAM_SECTION_SEPARATOR, "━" * 20)
         for separator in ("", "━" * 20, "━" * 51, market.TELEGRAM_SECTION_SEPARATOR):
             with self.subTest(separator_length=len(separator)):
                 summary = "\n".join(line for line in [
@@ -962,6 +1028,11 @@ class MarketSeparatorTests(unittest.TestCase):
 
 
 class MarketDeliveryDateTests(unittest.TestCase):
+    def test_same_minute_header_shows_time_only_once(self):
+        now = dt.datetime(2026, 12, 15, 1, 59, tzinfo=market.CN_TZ)
+        text = market.market_delivery_header("市场全景 24H | 12-15 01:59\n正文", "12-15 01:59", now)
+        self.assertEqual(text, "市场全景 24H | 12-15 01:59\n正文")
+
     def test_direct_market_send_labels_collection_and_delivery(self):
         report = market.build_market_report(24, "加密市场\n总市值 1.92万亿美元", generated_at="12-03 23:31")
         with (

@@ -93,7 +93,8 @@ class NoSummaryCacheFallbackTests(unittest.TestCase):
         with (
             patch.object(market, "MARKET_STATE", state),
             patch.object(market, "previous_derivatives_volume", return_value=None),
-            patch.object(market, "previous_eth_staking_total", return_value=None),
+            patch.object(market, "fetch_spot_prices", return_value={}),
+            patch.object(market, "fetch_funding_rates", return_value={}),
             patch.object(market, "fetch_dex_volume", return_value={}),
             patch.object(market, "fetch_global_volume", return_value=current),
             patch.object(market, "fetch_chain_activity", return_value={}),

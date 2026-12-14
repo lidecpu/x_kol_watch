@@ -47,6 +47,31 @@ class Page:
 
 
 class CoinGlassLiveTests(unittest.TestCase):
+    def test_market_header_can_load_before_dominance(self):
+        snapshot, pages = self.collect([
+            [LIQUIDATION], [RATIO],
+            [{"dominance": "", "derivatives_volume": "$129,705,087,114", "open_interest": "$92,280,728,185"},
+             DOMINANCE | {"liquidations": "$208,098,860"}],
+            [BALANCE],
+        ])
+        self.assertEqual(pages[2].reads, 2)
+        self.assertEqual(snapshot["market_structure"]["derivatives_volume"], 129705087114)
+        self.assertEqual(snapshot["market_structure"]["liquidations"], 208098860)
+        self.assertEqual(snapshot["market_structure"]["btc_dominance"], 59.94)
+
+    def test_header_amounts_and_partial_balance(self):
+        structure = market.normalize_coinglass_market_structure(DOMINANCE | {
+            "derivatives_volume": "$129,705,087,114", "open_interest": "$92.28B",
+            "liquidations": "$2.08亿",
+        })
+        self.assertEqual(structure["derivatives_volume"], 129705087114)
+        self.assertEqual(structure["open_interest"], 92280000000)
+        self.assertEqual(structure["liquidations"], 208000000)
+        for raw in ("--", None, "NaN"):
+            data = market.normalize_coinglass_market_structure(BALANCE | {"balance_change_30d": raw})
+            self.assertNotIn("exchange_balance_change_30d", data)
+            self.assertEqual(data["exchange_balance"], 2580736.30)
+
     def test_partial_snapshot_logs_failed_section_without_discarding_live_fields(self):
         snapshot = {"current_price": 80000, "_partial_errors": ["long_short_ratio:ValueError: timeout"]}
         with (

@@ -38,7 +38,7 @@ SENT_STATE = CACHE_DIR / "sent.json"
 MARKET_STATE = CACHE_DIR / "market.json"
 US_MACRO_STATE = CACHE_DIR / "us_macro_calendar.json"
 TELEGRAM_MESSAGE_LIMIT = 3900
-TELEGRAM_SECTION_SEPARATOR_WIDTH = 40
+TELEGRAM_SECTION_SEPARATOR_WIDTH = 20
 TELEGRAM_SECTION_SEPARATOR = "━" * TELEGRAM_SECTION_SEPARATOR_WIDTH
 TELEGRAM_VISUAL_GAP = "\u200b"
 TELEGRAM_SEND_RETRIES = 3
@@ -46,7 +46,11 @@ TELEGRAM_RETRY_BASE_SECONDS = 2.0
 TELEGRAM_RETRY_MAX_SECONDS = 30.0
 TELEGRAM_RETRYABLE_HTTP_CODES = frozenset({429})
 STABLECOIN_API_URL = "https://stablecoins.llama.fi/stablecoins?includePrices=true"
-ETHEREUM_STAKING_URL = "https://ethereum.org/zh/staking/"
+ETHEREUM_STAKING_URL = "https://www.validatorqueue.com/"
+COINGECKO_PRICES_URL = (
+    "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum"
+    "&vs_currencies=usd&include_24hr_change=true&include_last_updated_at=true"
+)
 COINGECKO_MARKET_CHART_URL = (
     "https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
     "?vs_currency=usd&days=2"
@@ -94,7 +98,7 @@ BLS_MACRO_RELEASE_FALLBACKS = {
 }
 US_MACRO_CALENDAR_LABELS = frozenset({"非农", "CPI", "美联储决议"})
 US_MACRO_CALENDAR_DISPLAY_LABELS = {"非农": "非农/失业率"}
-US_MACRO_CALENDAR_CACHE_VERSION = 2
+US_MACRO_CALENDAR_CACHE_VERSION = 3
 US_MACRO_CALENDAR_CACHE_TTL_SECONDS = 24 * 60 * 60
 US_MACRO_CALENDAR_FAILURE_COOLDOWN_SECONDS = 30 * 60
 STRATEGY_PURCHASES_URL = "https://www.strategy.com/purchases"
@@ -374,8 +378,13 @@ def fetch_stablecoin_supply() -> dict[str, dict[str, float]]:
     result: dict[str, dict[str, float]] = {}
     for symbol in ("USDT", "USDC"):
         asset = by_symbol.get(symbol, {})
-        current = float(asset.get("circulating", {}).get("peggedUSD"))
-        previous = float(asset.get("circulatingPrevDay", {}).get("peggedUSD"))
+        try:
+            current = float(asset.get("circulating", {}).get("peggedUSD"))
+            previous = float(asset.get("circulatingPrevDay", {}).get("peggedUSD"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(n) and n > 0 for n in (current, previous)):
+            continue
         chain_deltas: dict[str, float] = {}
         chain_circulating = asset.get("chainCirculating", {})
         if isinstance(chain_circulating, dict):
@@ -397,65 +406,27 @@ def fetch_stablecoin_supply() -> dict[str, dict[str, float]]:
     return result
 
 
-def fetch_eth_staking_metrics() -> dict[str, float]:
-    request = urllib.request.Request(
-        ETHEREUM_STAKING_URL,
-        headers={"Accept": "text/html", "User-Agent": "x-kol-watch"},
+def fetch_eth_staking_metrics() -> dict[str, Any]:
+    page = fetch_market_html(ETHEREUM_STAKING_URL)
+    timestamp = re.search(r"""data-last-updated=["']([\d.]+)["']""", page)
+    parser = HTMLTextLinkParser()
+    parser.feed(page)
+    stats = re.search(
+        r"Staked ETH:\s*([\d.]+)M\s*\(([\d.]+)%\)\s*APR:\s*([\d.]+)%",
+        parser.text(),
     )
-    with urllib.request.urlopen(request, timeout=STABLECOIN_TIMEOUT_SECONDS) as response:
-        page = response.read().decode("utf-8", "replace")
-
-    def metric_value(*labels: str) -> str:
-        for label in labels:
-            pattern = (
-                r"<code\b[^>]*>\s*([^<]+?)\s*</code>"
-                r"\s*<div\b[^>]*>(?:(?!<code\b)[\s\S])*?"
-                + re.escape(label)
-            )
-            match = re.search(pattern, page, re.IGNORECASE)
-            if match:
-                return re.sub(r"\s+", " ", match.group(1)).strip()
-
-        parser = HTMLTextLinkParser()
-        parser.feed(page)
-        visible_text = parser.text()
-        number = r"[\d,]+(?:\.\d+)?(?:[KMB])?"
-        for label in labels:
-            for fallback_pattern in (
-                rf"({number})\s*[%％]?\s*(?:ETH\s*)?{re.escape(label)}",
-                rf"{re.escape(label)}\s*({number})",
-            ):
-                fallback_match = re.search(fallback_pattern, visible_text, re.IGNORECASE)
-                if fallback_match:
-                    return fallback_match.group(1)
-        raise ValueError(f"missing Ethereum staking metric: {labels[0]}")
-
-    def metric_number(value: str) -> float:
-        cleaned = value.replace(",", "").strip()
-        multiplier = 1.0
-        if cleaned[-1:].upper() in {"K", "M", "B"}:
-            multiplier = {"K": 1e3, "M": 1e6, "B": 1e9}[cleaned[-1].upper()]
-            cleaned = cleaned[:-1]
-        return float(cleaned) * multiplier
-
-    raw_total = metric_value("质押的 ETH 总量", "Total ETH staked").rstrip("%")
-    raw_percent = metric_value(
-        "已质押的 ETH 百分比", "Percent of ETH staked"
-    ).rstrip("%")
-    raw_apr = metric_value("当前 APR", "Current APR").rstrip("%")
-    try:
-        total = metric_number(raw_total)
-        percent = metric_number(raw_percent)
-        apr = metric_number(raw_apr)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"invalid Ethereum staking metrics: {raw_total!r}, {raw_percent!r}, {raw_apr!r}"
-        ) from exc
-    if not all(math.isfinite(value) for value in (total, percent, apr)):
-        raise ValueError("non-finite Ethereum staking metrics")
-    if total <= 0 or not 0 <= percent <= 100 or apr < 0:
-        raise ValueError("out-of-range Ethereum staking metrics")
-    return {"total": total, "percent": percent, "apr": apr}
+    if not timestamp or not stats:
+        raise ValueError("missing Validator Queue network data")
+    updated = float(timestamp[1])
+    if not -300 <= cn_now().timestamp() - updated <= 86400:
+        raise ValueError("stale or future Validator Queue data")
+    millions, percent, apr = map(float, stats.groups())
+    if not (0 < millions < 150 and 0 < percent <= 100 and 0 <= apr <= 100):
+        raise ValueError("invalid Validator Queue data")
+    return {
+        "total": millions * 1e6, "percent": percent, "apr": apr,
+        "source_updated_at": dt.datetime.fromtimestamp(updated, CN_TZ),
+    }
 
 
 def fetch_us_treasury_debt() -> dict[str, Any]:
@@ -593,7 +564,7 @@ def bls_macro_schedule_fallback(now: dt.datetime) -> dict[str, dt.datetime]:
 def parse_fomc_calendar(page: str, now: dt.datetime) -> dt.datetime:
     parser = HTMLTextLinkParser()
     parser.feed(page)
-    text = parser.text()
+    text = " ".join(" ".join(parser.text_parts).split())
     month_pattern = (
         r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
         r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
@@ -609,9 +580,10 @@ def parse_fomc_calendar(page: str, now: dt.datetime) -> dt.datetime:
             continue
         next_marker = re.search(r"\b\d{4}\s+FOMC Meetings\b", text[marker.end():])
         section_end = marker.end() + next_marker.start() if next_marker else len(text)
-        section = text[marker.end():section_end]
+        # The closing note announces a January meeting for the following year.
+        section = text[marker.end():section_end].partition("Note:")[0]
         for match in re.finditer(
-            rf"\b({month_pattern})(?:/({month_pattern}))?\s+(\d{{1,2}})-(\d{{1,2}})",
+            rf"\b({month_pattern})(?:/({month_pattern}))?\s+(\d{{1,2}})-(\d{{1,2}})\b(?!,\s*\d{{4}})",
             section,
         ):
             start_month = month_numbers[match.group(1)[:3].lower()]
@@ -629,7 +601,7 @@ def parse_fomc_calendar(page: str, now: dt.datetime) -> dt.datetime:
     return min(upcoming)
 
 
-def fetch_us_macro_page(url: str) -> str:
+def fetch_market_html(url: str) -> str:
     request = urllib.request.Request(
         url,
         headers={
@@ -663,7 +635,7 @@ def load_us_macro_calendar_cache() -> dict[str, dict[str, str]]:
     state = load_json(US_MACRO_STATE, {})
     if not isinstance(state, dict):
         return {}
-    if state.get("version") == US_MACRO_CALENDAR_CACHE_VERSION:
+    if state.get("version") in (2, US_MACRO_CALENDAR_CACHE_VERSION):
         raw_events = state.get("events", {})
     elif state.get("version") == 1 and isinstance(state.get("snapshot"), dict):
         # Legacy snapshots can mix fallbacks with official dates even on partial success.
@@ -678,6 +650,8 @@ def load_us_macro_calendar_cache() -> dict[str, dict[str, str]]:
     events = {}
     now = cn_now()
     for label in US_MACRO_CALENDAR_LABELS:
+        if label == "美联储决议" and state.get("version") != US_MACRO_CALENDAR_CACHE_VERSION:
+            continue
         raw_event = raw_events.get(label)
         if not isinstance(raw_event, dict):
             continue
@@ -700,7 +674,7 @@ def save_us_macro_calendar_cache(events: dict[str, dict[str, str]]) -> None:
 def fetch_bls_macro_calendar(now: dt.datetime) -> dict[str, dt.datetime]:
     try:
         calendar = parse_bls_macro_schedule(
-            fetch_us_macro_page(BLS_RELEASE_SCHEDULE_URL.format(year=now.year)),
+            fetch_market_html(BLS_RELEASE_SCHEDULE_URL.format(year=now.year)),
             now,
         )
     except ValueError:
@@ -709,7 +683,7 @@ def fetch_bls_macro_calendar(now: dt.datetime) -> dict[str, dt.datetime]:
         return calendar
     try:
         next_year = parse_bls_macro_schedule(
-            fetch_us_macro_page(BLS_RELEASE_SCHEDULE_URL.format(year=now.year + 1)),
+            fetch_market_html(BLS_RELEASE_SCHEDULE_URL.format(year=now.year + 1)),
             now,
         )
     except (OSError, ValueError, TypeError):
@@ -749,7 +723,7 @@ def fetch_us_macro_calendar(*, persist: bool = True) -> dict[str, Any]:
         jobs = {
             "BLS": lambda: fetch_bls_macro_calendar(now),
             "FOMC": lambda: {
-                "美联储决议": parse_fomc_calendar(fetch_us_macro_page(FOMC_CALENDAR_URL), now),
+                "美联储决议": parse_fomc_calendar(fetch_market_html(FOMC_CALENDAR_URL), now),
             },
         }
         futures = {
@@ -1446,30 +1420,49 @@ def fetch_farside_etf_flow(url: str) -> dict[str, Any]:
     return parse_farside_etf_flow_html(page)
 
 
+def fetch_spot_prices() -> dict[str, dict[str, float]]:
+    payload = fetch_market_json(COINGECKO_PRICES_URL)
+    prices = {}
+    for symbol, coin in (("BTC", "bitcoin"), ("ETH", "ethereum")):
+        try:
+            row = payload[coin]
+            price = float(row["usd"])
+            percent = float(row["usd_24h_change"])
+            age = cn_now().timestamp() - float(row["last_updated_at"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if -300 <= age <= 900 and 0 < price < math.inf and -100 < percent < math.inf:
+            prices[symbol] = {"price": price, "percent": percent}
+    return prices
+
+
 def fetch_stablecoin_volumes() -> dict[str, dict[str, float]]:
     result: dict[str, dict[str, float]] = {}
     for symbol, coin_id in (("USDT", "tether"), ("USDC", "usd-coin")):
-        history = fetch_market_json(COINGECKO_MARKET_CHART_URL.format(coin_id=coin_id))
-        points = history.get("total_volumes", [])
-        valid_points = [
-            (float(point[0]), float(point[1]))
-            for point in points
-            if isinstance(point, list) and len(point) >= 2
-        ]
-        if not valid_points:
-            raise ValueError(f"missing CoinGecko volume history for {symbol}")
-        latest_ms = max(point[0] for point in valid_points)
-        current = max(valid_points, key=lambda point: point[0])[1]
-        target_ms = latest_ms - 24 * 60 * 60 * 1000
-        previous = min(valid_points, key=lambda point: abs(point[0] - target_ms))[1]
-        delta = current - previous
-        result[symbol] = {
-            "current": current,
-            "delta": delta,
-            "percent": delta / previous * 100 if previous else 0.0,
-        }
-    if set(result) != {"USDT", "USDC"}:
-        raise ValueError("missing USDT or USDC CoinGecko volume")
+        try:
+            history = fetch_market_json(COINGECKO_MARKET_CHART_URL.format(coin_id=coin_id))
+            points = {}
+            for pair in history["total_volumes"]:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    continue
+                try:
+                    timestamp, volume = map(float, pair)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(timestamp) and 0 < volume < math.inf:
+                    points[timestamp / 1000] = volume
+            latest = max(points)
+            if not -300 <= cn_now().timestamp() - latest <= GLOBAL_VOLUME_MAX_AGE_SECONDS:
+                raise ValueError("stale or future volume")
+            current = points[latest]
+            result[symbol] = {"current": current}
+            target = latest - 86400
+            anchor = min(points, key=lambda t: abs(t - target))
+            if abs(anchor - target) <= 1800:
+                delta = current - points[anchor]
+                result[symbol].update(delta=delta, percent=delta / points[anchor] * 100)
+        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as exc:
+            print(f"[stablecoin-volume-error] {symbol}: {exc}", file=sys.stderr)
     return result
 
 
@@ -1653,26 +1646,49 @@ def fetch_chain_activity() -> dict[str, Any]:
     }
 
 
-def fetch_derivatives_volume() -> float:
+def fetch_funding_rates() -> dict[str, float]:
     payload = fetch_market_json(COINGECKO_DERIVATIVES_URL)
-    if not isinstance(payload, list):
-        raise ValueError("invalid CoinGecko derivatives response")
-    total = 0.0
-    valid = 0
+    rates = {}
     for market in payload:
-        if not isinstance(market, dict):
+        if not isinstance(market, dict) or market.get("exchange_id") != "binance_futures":
+            continue
+        symbol = market.get("symbol")
+        if symbol not in ("BTCUSDT", "ETHUSDT") or market.get("contract_type") != "perpetual":
             continue
         try:
-            volume = float(market.get("volume_24h"))
-        except (TypeError, ValueError):
+            rate = float(market["funding_rate"])
+            age = cn_now().timestamp() - float(market["last_traded_at"])
+        except (TypeError, ValueError, KeyError):
             continue
-        if not math.isfinite(volume) or volume < 0:
+        if -300 <= age <= 3600 and abs(rate) <= 10:
+            rates[symbol[:3]] = rate
+    return rates
+
+
+def fetch_derivatives_volume() -> dict[str, Any]:
+    # The tickers endpoint is paginated. Aggregate reported BTC totals by exchange instead.
+    rows = fetch_market_json(COINGECKO_DERIVATIVES_URL + "/exchanges?per_page=250")
+    if not isinstance(rows, list) or not 0 < len(rows) < 250:
+        raise ValueError("incomplete exchange list")
+    totals = {}
+    for key, field in (("volume", "trade_volume_24h_btc"), ("open_interest", "open_interest_btc")):
+        amounts = {}
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            try:
+                value = float(row[field])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if 0 < value < math.inf:
+                amounts[row["id"]] = value
+        if not amounts:
             continue
-        total += volume
-        valid += 1
-    if not valid:
-        raise ValueError("missing CoinGecko derivatives volume")
-    return total
+        totals[key] = sum(amounts.values())
+        totals[key + "_count"] = len(amounts)
+        if key == "volume":
+            totals["scope"] = hashlib.sha256(",".join(sorted(amounts)).encode()).hexdigest()[:16]
+    return totals
 
 
 def fetch_dex_volume() -> dict[str, float]:
@@ -1689,56 +1705,47 @@ def fetch_dex_volume() -> dict[str, float]:
     }
 
 
-def previous_derivatives_volume(day: str) -> float | None:
-    state = load_json(MARKET_STATE, {"version": 1, "snapshots": {}})
-    snapshots = state.get("snapshots", {}) if isinstance(state, dict) else {}
-    if not isinstance(snapshots, dict):
+def previous_derivatives_volume(now: dt.datetime, source: str) -> float | None:
+    state = load_json(MARKET_STATE, {})
+    history = state.get("derivatives_history") if isinstance(state, dict) else None
+    if not isinstance(history, dict):
         return None
-    previous = snapshots.get(day)
-    if not isinstance(previous, dict):
-        return None
-    try:
-        value = float(previous.get("derivatives_volume"))
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) and value >= 0 else None
+    target = now - dt.timedelta(hours=24)
+    closest = None
+    tolerance = 1800
+    for stamp, row in history.items():
+        if not isinstance(row, dict) or row.get("source") != source:
+            continue
+        captured = parse_cache_timestamp(stamp)
+        if captured is None:
+            continue
+        gap = abs((captured - target).total_seconds())
+        try:
+            value = float(row["volume"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if gap <= tolerance and 0 < value < math.inf:
+            tolerance, closest = gap, value
+    return closest
 
 
-def save_derivatives_snapshot(day: str, value: float) -> None:
+def save_derivatives_snapshot(now: dt.datetime, value: float, source: str) -> None:
     state = load_json(MARKET_STATE, {"version": 1, "snapshots": {}})
     if not isinstance(state, dict):
         state = {"version": 1, "snapshots": {}}
-    snapshots = state.get("snapshots")
-    if not isinstance(snapshots, dict):
-        snapshots = {}
-    snapshots.setdefault(day, {})
-    if not isinstance(snapshots[day], dict):
-        snapshots[day] = {}
-    snapshots[day]["derivatives_volume"] = value
-    snapshots[day]["captured_at"] = cn_now().isoformat(timespec="seconds")
-    keep = sorted(snapshots)[-MARKET_SNAPSHOT_RETENTION_DAYS:]
-    state["version"] = 1
-    state["snapshots"] = {key: snapshots[key] for key in keep}
+    history = state.get("derivatives_history")
+    if not isinstance(history, dict):
+        history = {}
+    history[now.isoformat(timespec="seconds")] = {"volume": value, "source": source}
+    state["derivatives_history"] = {
+        stamp: row for stamp, row in history.items()
+        if (at := parse_cache_timestamp(stamp)) and now - dt.timedelta(hours=48) <= at <= now
+    }
     save_json(MARKET_STATE, state)
 
 
-def previous_eth_staking_total(day: str) -> float | None:
-    state = load_json(MARKET_STATE, {"version": 1, "snapshots": {}})
-    snapshots = state.get("snapshots", {}) if isinstance(state, dict) else {}
-    if not isinstance(snapshots, dict):
-        return None
-    previous = snapshots.get(day)
-    if not isinstance(previous, dict):
-        return None
-    try:
-        value = float(previous.get("eth_staking_total"))
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) and value >= 0 else None
-
-
 def save_eth_staking_snapshot(
-    day: str, metrics: dict[str, float], *, persist: bool = True,
+    day: str, metrics: dict[str, Any], *, persist: bool = True,
 ) -> dict[str, Any]:
     state = load_json(MARKET_STATE, {"version": 1, "snapshots": {}})
     if not isinstance(state, dict):
@@ -1928,6 +1935,10 @@ def visible_yi_change(value: float) -> bool:
 
 
 def compact_btc_change(value: float) -> str:
+    if value == 0:
+        return "0枚"
+    if abs(value) < 1:
+        return ("+" if value > 0 else "-") + "不足1枚"
     if abs(value) >= 1e4:
         return f"{value / 1e4:+.2f}万枚"
     return f"{value:+,.0f}枚"
@@ -1981,38 +1992,17 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
     # Current market sections are live-only; persisted snapshots remain only for
     # historical comparisons such as "yesterday" deltas.
     now = cn_now()
-    dex_volume: dict[str, float] = {}
-    global_volume: dict[str, float] = {}
-    derivatives_volume: dict[str, float] = {}
-    chain_activity: dict[str, Any] = {}
-    coinglass_snapshot: dict[str, Any] = {}
     hyperliquid_liquidation: dict[str, Any] = {}
     coinglass_market_structure: dict[str, Any] = {}
-    eth_staking: dict[str, Any] = {}
-    us_treasury_debt: dict[str, Any] = {}
-    us_treasury_yields: dict[str, Any] = {}
     spot_etf_flows: dict[str, Any] = {}
     etf_lines: list[str] = []
-    strategy_btc: dict[str, Any] = {}
-    bitmine_eth: dict[str, Any] = {}
-    us_macro_calendar: dict[str, Any] = {}
-    supply: dict[str, dict[str, float]] = {}
-    volumes: dict[str, dict[str, float]] = {}
-    derivatives_snapshot: float | None = None
-    eth_staking_snapshot: dict[str, float] | None = None
     market_errors = (
         OSError, ValueError, TypeError, KeyError, AttributeError,
         json.JSONDecodeError, http.client.HTTPException,
     )
-    previous_day = (cn_now().date() - dt.timedelta(days=1)).isoformat()
-    try:
-        previous_derivatives = previous_derivatives_volume(previous_day)
-        previous_eth_staking = previous_eth_staking_total(previous_day)
-    except market_errors as exc:
-        previous_derivatives = None
-        previous_eth_staking = None
-        print(f"[market-snapshot-error] {type(exc).__name__}: {exc}", file=sys.stderr)
     source_jobs = {
+        "prices": (fetch_spot_prices, market_errors, "spot-prices"),
+        "funding": (fetch_funding_rates, market_errors, "funding"),
         "dex_volume": (fetch_dex_volume, market_errors, "dex-volume"),
         "global_volume": (fetch_global_volume, market_errors, "global-volume"),
         "chain_activity": (
@@ -2020,7 +2010,6 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             market_errors,
             "chain-activity",
         ),
-        "derivatives_current": (fetch_derivatives_volume, market_errors, "derivatives-volume"),
         "eth_staking_current": (fetch_eth_staking_metrics, market_errors, "eth-staking"),
         "us_treasury_debt": (fetch_us_treasury_debt, market_errors, "us-treasury-debt"),
         "us_treasury_yields": (
@@ -2079,6 +2068,8 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
                 print(f"[{label}-error] {type(exc).__name__}: {exc}", file=sys.stderr)
 
     dex_volume = fetched.get("dex_volume", {})
+    prices = fetched.get("prices", {})
+    funding = fetched.get("funding", {})
     global_volume = fetched.get("global_volume", {})
     global_volume_valid = bool(global_volume.get("volume_valid", True)) if global_volume else False
     chain_activity = fetched.get("chain_activity", {})
@@ -2094,35 +2085,48 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
     volumes = fetched.get("volumes", {})
     us_treasury_debt = fetched.get("us_treasury_debt", {})
     us_treasury_yields = fetched.get("us_treasury_yields", {})
-    if "derivatives_current" in fetched:
-        current = float(fetched["derivatives_current"])
-        derivatives_volume = {"current": current}
-        if previous_derivatives is not None:
-            delta = current - previous_derivatives
-            derivatives_volume["delta"] = delta
-            derivatives_volume["percent"] = (
-                delta / previous_derivatives * 100 if previous_derivatives else 0.0
-            )
-        derivatives_snapshot = current
-    if fetched.get("eth_staking_current"):
-        current_staking = dict(fetched["eth_staking_current"])
-        eth_staking = current_staking
-        if previous_eth_staking is not None:
-            eth_staking["delta"] = current_staking["total"] - previous_eth_staking
-        eth_staking_snapshot = current_staking
-
-    today = cn_now().date().isoformat()
-    if derivatives_snapshot is not None and persist:
-        save_derivatives_snapshot(today, derivatives_snapshot)
-    if eth_staking_snapshot is not None:
-        eth_staking.update(save_eth_staking_snapshot(
-            today, eth_staking_snapshot, persist=persist,
-        ) or {})
+    eth_staking = dict(fetched.get("eth_staking_current", {}))
+    btc_price = prices.get("BTC", {}).get("price")
+    volume = coinglass_market_structure.get("derivatives_volume")
+    interest = coinglass_market_structure.get("open_interest")
+    liquidations = coinglass_market_structure.get("liquidations")
+    volume_label, interest_label = "全网成交", "持仓"
+    source = "coinglass"
+    exchanges = {}
+    if btc_price and (not volume or not interest):
+        try:
+            exchanges = fetch_derivatives_volume()
+        except market_errors as exc:
+            print(f"[derivatives-volume-error] {type(exc).__name__}: {exc}", file=sys.stderr)
+    if not volume and btc_price and exchanges.get("volume"):
+        volume = exchanges["volume"] * btc_price
+        volume_label = f"成交（{exchanges['volume_count']}家）"
+        source = f"coingecko:{exchanges['scope']}"
+    if not interest and btc_price and exchanges.get("open_interest"):
+        interest = exchanges["open_interest"] * btc_price
+        interest_label = f"持仓（{exchanges['open_interest_count']}家）"
+    previous_derivatives = None
+    volume_time = coinglass_captured_at if source == "coinglass" else cn_now()
+    volume_time = volume_time or now
+    try:
+        if volume:
+            previous_derivatives = previous_derivatives_volume(volume_time, source)
+            if persist:
+                save_derivatives_snapshot(volume_time, volume, source)
+        if eth_staking:
+            eth_staking.update(save_eth_staking_snapshot(
+                now.date().isoformat(), eth_staking, persist=persist,
+            ) or {})
+    except market_errors as exc:
+        print(f"[market-snapshot-error] {type(exc).__name__}: {exc}", file=sys.stderr)
 
     market_lines: list[str] = []
     spot_lines: list[str] = []
-    if global_volume or coinglass_market_structure:
+    if global_volume or coinglass_market_structure or prices:
         market_lines.append("加密市场")
+        for symbol, quote in prices.items():
+            price = f"{quote['price']:,.2f}".removesuffix(".00")
+            market_lines.append(f"{symbol} ${price} | 24H {quote['percent']:+.2f}%")
         if global_volume.get("market_cap") is not None:
             market_cap_percent = global_volume.get("market_cap_percent")
             market_cap_change = (
@@ -2154,17 +2158,18 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
                 dominance_parts.append(f"ETH占比 {global_volume['eth_dominance']:.2f}%")
             market_lines.append(" | ".join(dominance_parts))
         if "exchange_balance" in coinglass_market_structure:
-            exchange_line = (
-                f"交易所BTC {coinglass_market_structure['exchange_balance'] / 1e4:.2f}万枚 | "
-                f"24H {compact_btc_change(coinglass_market_structure['exchange_balance_change_24h'])} | "
-                f"7D {compact_btc_change(coinglass_market_structure['exchange_balance_change_7d'])} | "
-                f"30D {compact_btc_change(coinglass_market_structure['exchange_balance_change_30d'])}"
-            )
-            if coinglass_market_structure and coinglass_captured_at is not None:
-                exchange_line += (
-                    f" | 数据截至 {coinglass_captured_at.strftime('%m-%d %H:%M')}"
-                )
+            exchange_line = f"交易所BTC {coinglass_market_structure['exchange_balance'] / 1e4:.2f}万枚"
+            if coinglass_captured_at is not None:
+                exchange_line += f" | 观测 {coinglass_captured_at:%m-%d %H:%M}"
             market_lines.append(exchange_line)
+            changes = []
+            for period in ("24h", "7d", "30d"):
+                change = coinglass_market_structure.get("exchange_balance_change_" + period)
+                text = compact_btc_change(change) if change is not None else "暂不可用"
+                if period == "30d" and change == 0:
+                    text = "0枚（待核验）"
+                changes.append(f"{period.upper()} {text}")
+            market_lines.append(" | ".join(changes))
         else:
             market_lines.append("交易所BTC 暂不可用")
         if global_volume_valid:
@@ -2197,14 +2202,21 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         spot_lines.append("CEX估算 暂不可用")
     if spot_lines:
         market_lines.extend(["市场现货（亿美元）", *spot_lines])
-    if derivatives_volume:
-        futures_text = f"全网 {derivatives_volume['current'] / 1e8:.2f}亿"
-        if "delta" in derivatives_volume:
-            futures_text += (
-                f" | 较上一日快照 {signed_yi(derivatives_volume['delta'])}"
-                f"（{derivatives_volume['percent']:+.2f}%）"
-            )
-        market_lines.extend(["市场合约（亿美元）", futures_text])
+    if volume or interest or liquidations or funding:
+        market_lines.append("市场合约（亿美元）")
+        if volume:
+            text = f"{volume_label} {volume / 1e8:.2f}亿"
+            if previous_derivatives:
+                text += f" | 24H {(volume / previous_derivatives - 1) * 100:+.2f}%"
+            market_lines.append(text)
+        if interest:
+            market_lines.append(f"{interest_label} {interest / 1e8:.2f}亿")
+        if liquidations:
+            market_lines.append(f"24H爆仓 {liquidations / 1e8:.2f}亿")
+        if funding:
+            market_lines.append("币安永续费率 " + " | ".join(
+                f"{symbol} {funding[symbol]:+.4f}%" for symbol in ("BTC", "ETH") if symbol in funding
+            ))
     if chain_activity:
         assets = chain_activity["assets"]
         market_lines.extend([
@@ -2243,17 +2255,10 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         long_percent = long_users / total_users * 100
         short_percent = short_users / total_users * 100
         ratio_value = float(ratio["ratio"])
-        if long_users > short_users:
-            crowding = "多单人数占优"
-        elif short_users > long_users:
-            crowding = "空单人数占优"
-        else:
-            crowding = "人数相当"
         liquidation_lines.extend([
-            "持仓人数多空比（1天）",
+            f"持仓人数多空比 {ratio_value:.2f}（1天）",
             f"多单 {long_users:,}（{long_percent:.2f}%） | "
             f"空单 {short_users:,}（{short_percent:.2f}%）",
-            f"多空比 {ratio_value:.2f}（{crowding}）",
         ])
     else:
         liquidation_lines.append("持仓人数多空比（1天）暂不可用")
@@ -2273,21 +2278,13 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             f"收益率（截至 {yield_date}）",
             f"2年 {us_treasury_yields['2y']:.2f}% | 5年 {us_treasury_yields['5y']:.2f}%",
             f"10年 {us_treasury_yields['10y']:.2f}% | 30年 {us_treasury_yields['30y']:.2f}%",
+            f"10年-2年利差 {(us_treasury_yields['10y'] - us_treasury_yields['2y']) * 100:+.0f}基点",
         ])
     if eth_staking:
-        staking_lines = [f"质押量 {eth_staking['total'] / 1e4:.2f}万枚"]
-        if "delta" in eth_staking and f"{abs(eth_staking['delta']) / 1e4:.2f}" != "0.00":
-            staking_lines[0] += f" | 较昨日 {eth_staking['delta'] / 1e4:+.2f}万枚"
-        staking_lines.append(
-            f"比例 {compact_percent(eth_staking['percent'])} | APR {compact_percent(eth_staking['apr'])}"
-        )
-        observed_at = parse_cache_timestamp(eth_staking.get("observed_at"))
-        observed_label = (
-            observed_at.strftime("%m-%d %H:%M")
-            if observed_at is not None
-            else "未知"
-        )
-        staking_lines.append(f"来源 ethereum.org | 本次观测 {observed_label}")
+        staking_lines = [
+            f"质押量约 {eth_staking['total'] / 1e4:.0f}万枚 | 占比 {compact_percent(eth_staking['percent'])}",
+            f"APR {compact_percent(eth_staking['apr'])} | Validator Queue {eth_staking['source_updated_at']:%m-%d %H:%M}",
+        ]
         unchanged_since = parse_cache_timestamp(eth_staking.get("unchanged_since"))
         if unchanged_since is not None and (
             (now - unchanged_since).total_seconds() >= ETH_STAKING_UNCHANGED_WARNING_SECONDS
@@ -2322,16 +2319,19 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
                 fields.append("链上流通量变化 " + " | ".join(chain_fields))
         if symbol in volumes:
             item = volumes[symbol]
-            fields.append(
-                f"现货成交 {item['current'] / 1e8:.2f}亿 | "
-                f"{signed_yi(item['delta'])}（{item['percent']:+.2f}%）"
-            )
+            text = f"现货成交 {item['current'] / 1e8:.2f}亿"
+            if "percent" in item:
+                text += f" | 24H {item['percent']:+.2f}%"
+            fields.append(text)
         if fields:
             fields[0] = f"{symbol}{fields[0]}"
             if stablecoin_sections:
                 stablecoin_sections.append(TELEGRAM_VISUAL_GAP)
             stablecoin_sections.extend(fields)
     if stablecoin_sections:
+        if "USDT" in supply and "USDC" in supply:
+            combined = supply["USDT"]["delta"] + supply["USDC"]["delta"]
+            stablecoin_sections.insert(0, f"USDT+USDC 流通量日变化 {signed_yi(combined)}")
         stablecoin_lines.extend(["稳定币", *stablecoin_sections])
     strategy_lines: list[str] = []
     if strategy_btc:
@@ -2382,6 +2382,8 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
             f"已质押 {bitmine_eth['staked'] / 1e4:.2f}万枚",
         ])
     available = {
+        "BTC行情": "BTC" in prices,
+        "ETH行情": "ETH" in prices,
         "总市值": global_volume.get("market_cap") is not None,
         "总市值24H变化": global_volume.get("market_cap_percent") is not None,
         "BTC占比": (
@@ -2394,7 +2396,11 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         "全网现货成交": global_volume_valid,
         "DEX现货成交": bool(dex_volume),
         "CEX现货估算": cex_available,
-        "全网合约成交": bool(derivatives_volume),
+        "合约成交": bool(volume),
+        "合约持仓": bool(interest),
+        "24H爆仓": bool(liquidations),
+        "BTC资金费率": "BTC" in funding,
+        "ETH资金费率": "ETH" in funding,
         "BTC链上交易": bool(chain_activity.get("assets", {}).get("btc")),
         "ETH链上交易": bool(chain_activity.get("assets", {}).get("eth")),
         "Hyperliquid清算价": bool(
@@ -2413,6 +2419,8 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         "美国国债总额": bool(us_treasury_debt),
         "美国国债收益率": bool(us_treasury_yields),
     }
+    if available["交易所BTC"]:
+        available["交易所BTC 30D"] = "exchange_balance_change_30d" in coinglass_market_structure
     for symbol in ("BTC", "ETH"):
         try:
             spot_etf_flow_values(spot_etf_flows.get(symbol))
@@ -3186,12 +3194,22 @@ COINGLASS_MARKET_STRUCTURE_JS = r"""
   const percentages = dominance.filter(text =>
     /^[+-]?\d+(?:\.\d+)?%$/.test(text.replace(/,/g, ''))
   );
-  if (!hasLabel || percentages.length !== 2) {
-    return {dominance_change: '', dominance: ''};
-  }
+  const amount = (path, label) => {
+    for (const a of document.querySelectorAll(`a[href$="${path}"]`)) {
+      const text = (a.textContent || '').replace(/\s/g, '');
+      if (text.startsWith(label)) {
+        const value = text.match(/\$[\d,.]+[万亿KMBT]?(?=[+-]|$)/);
+        if (value) return value[0];
+      }
+    }
+    return null;
+  };
   return {
-    dominance_change: percentages[0],
-    dominance: percentages[1]
+    dominance_change: hasLabel && percentages.length === 2 ? percentages[0] : '',
+    dominance: hasLabel && percentages.length === 2 ? percentages[1] : '',
+    derivatives_volume: amount('/zh/pro/futures/FuturesVolume', '24小时成交额'),
+    open_interest: amount('/zh/pro/futures/Cryptofutures', '持仓'),
+    liquidations: amount('/zh/liquidations', '24小时爆仓')
   };
 }
 """
@@ -3207,7 +3225,7 @@ COINGLASS_BALANCE_TOTAL_JS = r"""
   if (!total) return null;
   const cells = Array.from(total.querySelectorAll('td'))
     .map(cell => (cell.textContent || '').trim());
-  if (cells.length < 6) return null;
+  if (cells.length < 5) return null;
   return {
     balance: cells[cells.length - 4],
     balance_change_24h: cells[cells.length - 3],
@@ -3555,24 +3573,31 @@ def normalize_coinglass_market_structure(raw: Any) -> dict[str, float]:
         raise ValueError("missing CoinGlass market structure data")
 
     def parse_number(value: Any, suffix: str = "") -> float:
-        text = str(value or "").strip().replace(",", "")
+        text = str(value).strip().replace(",", "")
         if suffix and text.endswith(suffix):
             text = text[:-len(suffix)].strip()
         return float(text)
 
     normalized: dict[str, float] = {}
+    units = {"": 1, "万": 1e4, "亿": 1e8, "K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
+    for field in ("derivatives_volume", "open_interest", "liquidations"):
+        match = re.fullmatch(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)([万亿KMBT]?)", str(raw.get(field)))
+        if match:
+            amount = parse_number(match[1]) * units[match[2]]
+            if 0 < amount < math.inf:
+                normalized[field] = amount
     if "dominance" in raw:
         try:
             dominance = parse_number(raw.get("dominance"), "%")
             dominance_change = parse_number(raw.get("dominance_change"), "%")
-        except (TypeError, ValueError) as exc:
-            raise ValueError("invalid CoinGlass dominance data") from exc
-        if not math.isfinite(dominance_change) or not 0 <= dominance <= 100:
-            raise ValueError("out-of-range CoinGlass dominance data")
-        normalized.update(
-            btc_dominance=dominance,
-            btc_dominance_change_24h=dominance_change,
-        )
+        except (TypeError, ValueError):
+            pass
+        else:
+            if math.isfinite(dominance_change) and 0 < dominance <= 100:
+                normalized.update(
+                    btc_dominance=dominance,
+                    btc_dominance_change_24h=dominance_change,
+                )
     if "balance" not in raw:
         if normalized:
             return normalized
@@ -3583,10 +3608,9 @@ def normalize_coinglass_market_structure(raw: Any) -> dict[str, float]:
         balance = parse_number(balance_text, "万") * balance_multiplier
         balance_change_24h = parse_number(raw.get("balance_change_24h"))
         balance_change_7d = parse_number(raw.get("balance_change_7d"))
-        balance_change_30d = parse_number(raw.get("balance_change_30d"))
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid CoinGlass market structure data") from exc
-    balance_changes = (balance_change_24h, balance_change_7d, balance_change_30d)
+    balance_changes = (balance_change_24h, balance_change_7d)
     values = (balance, *balance_changes)
     if not all(math.isfinite(value) for value in values):
         raise ValueError("non-finite CoinGlass market structure data")
@@ -3599,8 +3623,13 @@ def normalize_coinglass_market_structure(raw: Any) -> dict[str, float]:
         "exchange_balance": balance,
         "exchange_balance_change_24h": balance_change_24h,
         "exchange_balance_change_7d": balance_change_7d,
-        "exchange_balance_change_30d": balance_change_30d,
     })
+    try:
+        change = parse_number(raw.get("balance_change_30d"))
+    except (TypeError, ValueError):
+        change = None
+    if change is not None and abs(change) <= balance:
+        normalized["exchange_balance_change_30d"] = change
     return normalized
 
 
@@ -3667,13 +3696,23 @@ def fetch_coinglass_live() -> dict[str, Any]:
                                 pass
                             deadline = time.monotonic() + COINGLASS_PAGE_WAIT_SECONDS
                             last_error: Exception | None = None
+                            partial = {}
                             while time.monotonic() < deadline:
                                 raw = await page.evaluate(script)
                                 try:
-                                    return normalize(raw)
+                                    data = normalize(raw)
+                                    if url != COINGLASS_MARKET_OVERVIEW_URL:
+                                        return data
+                                    partial.update(data)
+                                    if all(k in partial for k in (
+                                        "btc_dominance", "derivatives_volume", "open_interest", "liquidations",
+                                    )):
+                                        return partial
                                 except (TypeError, ValueError, OverflowError) as exc:
                                     last_error = exc
                                 await page.wait_for_timeout(500)
+                            if partial:
+                                return partial
                             raise ValueError(f"CoinGlass page data timeout: {last_error}")
                         finally:
                             await page.close()
@@ -6610,6 +6649,8 @@ def scheduled_send_key(args: argparse.Namespace) -> str:
 def market_delivery_header(text: str, collected_at: str, sending_at: dt.datetime, *, legacy: bool = False) -> str:
     header, separator, body = text.partition("\n")
     header = re.sub(r" \| \d{2}-\d{2} \d{2}:\d{2}$", "", header)
+    if not legacy and collected_at == sending_at.strftime("%m-%d %H:%M"):
+        return f"{header} | {collected_at}{separator}{body}"
     time_label = "原任务" if legacy else "采集"
     return (
         f"{header} | {time_label} {collected_at or '时间未知'} | "

@@ -52,6 +52,7 @@ class MarketReportingTests(unittest.TestCase):
             ],
             "long_short_ratio": {"long_users": 100, "short_users": 50, "ratio": 2},
             "market_structure": {
+                "liquidations": 250000000,
                 "btc_dominance": 60, "btc_dominance_change_24h": 0.2,
                 "exchange_balance": 2580736,
                 "exchange_balance_change_24h": 0,
@@ -67,8 +68,18 @@ class MarketReportingTests(unittest.TestCase):
                 "btc_dominance": 60, "eth_dominance": 11,
             },
             "fetch_dex_volume": {"current": 1e10, "delta": 2e9, "percent": 25},
-            "fetch_derivatives_volume": 3e11,
-            "fetch_eth_staking_metrics": {"total": 44020000, "percent": 35, "apr": 2.5},
+            "fetch_spot_prices": {
+                "BTC": {"price": 80000, "percent": 1.2},
+                "ETH": {"price": 2000, "percent": -3},
+            },
+            "fetch_funding_rates": {"BTC": 0.0024, "ETH": -0.0012},
+            "fetch_derivatives_volume": {
+                "volume": 3750000, "volume_count": 99, "scope": "test",
+                "open_interest": 1000000, "open_interest_count": 98,
+            },
+            "fetch_eth_staking_metrics": {
+                "total": 44000000, "percent": 35, "apr": 2.5, "source_updated_at": self.now,
+            },
             "fetch_chain_activity": {
                 "record_date": dt.date(2026, 11, 6),
                 "assets": {
@@ -132,7 +143,7 @@ class MarketReportingTests(unittest.TestCase):
                 "非农": dt.datetime(2026, 12, 4, 21, 30, tzinfo=market.CN_TZ),
             }))
             stack.enter_context(patch.object(
-                market, "fetch_us_macro_page",
+                market, "fetch_market_html",
                 return_value="<h4>2026 FOMC Meetings</h4>\n<p>December 8-9</p>",
             ))
             stack.enter_context(redirect_stdout(stdout))
@@ -159,6 +170,13 @@ class MarketReportingTests(unittest.TestCase):
         self.assertEqual(status["status"], "complete")
         self.assertEqual(status["missing"], [])
         self.assertIn("现价 $80,000", summary)
+        self.assertIn("BTC $80,000 | 24H +1.20%", summary)
+        self.assertIn("成交（99家） 3000.00亿", summary)
+        self.assertIn("持仓（98家） 800.00亿", summary)
+        self.assertIn("币安永续费率 BTC +0.0024% | ETH -0.0012%", summary)
+        self.assertIn("10年-2年利差 +35基点", summary)
+        self.assertIn("USDT+USDC 流通量日变化 +2.00亿", summary)
+        self.assertEqual(len(market.telegram_report_chunks([market.build_market_report(24, summary)])), 1)
         self.assertNotIn("数据提示", summary)
 
     def test_partial_report_warns_for_each_missing_metric_without_hiding_good_data(self):
@@ -196,7 +214,7 @@ class MarketReportingTests(unittest.TestCase):
         )
         self.assertIn("现价 $80,000", summary)
         self.assertEqual(self.status(stderr)["status"], "partial")
-        self.assertIn("全网合约成交", self.status(stderr)["missing"])
+        self.assertIn("合约成交", self.status(stderr)["missing"])
 
     def test_debt_failure_does_not_hide_live_yields(self):
         summary, _, stderr = self.run_market(fetch_us_treasury_debt=TimeoutError())
@@ -216,7 +234,7 @@ class MarketReportingTests(unittest.TestCase):
                 before = (self.state.read_bytes(), self.calendar.read_bytes())
                 result, stdout, stderr = self.run_market(arguments)
                 self.assertEqual(result, 0)
-                self.assertIn("质押量 4402.00万枚", stdout)
+                self.assertIn("质押量约 4400万枚", stdout)
                 self.assertIn("本次观测 11-08 23:45", stdout)
                 self.assertEqual((self.state.read_bytes(), self.calendar.read_bytes()), before)
                 self.assertEqual(self.status(stderr)["status"], "complete")
@@ -226,8 +244,8 @@ class MarketReportingTests(unittest.TestCase):
             result, _, _ = self.run_market(["--market-only", "--send"])
         self.assertEqual(result, 0)
         state = json.loads(self.state.read_text(encoding="utf-8"))
-        self.assertEqual(state["snapshots"]["2026-11-08"]["derivatives_volume"], 3e11)
-        self.assertEqual(state["snapshots"]["2026-11-08"]["eth_staking_total"], 44020000)
+        self.assertEqual(state["derivatives_history"][self.now.isoformat()]["volume"], 3e11)
+        self.assertEqual(state["snapshots"]["2026-11-08"]["eth_staking_total"], 44000000)
         self.assertEqual(state["unrelated"], {"keep": True})
 
 

@@ -26,6 +26,24 @@ class StoredStateTests(unittest.TestCase):
 class MacroSourceStatusTests(StoredStateTests):
     fomc_page = "<h4>2026 FOMC Meetings</h4>\n<p>December 8-9</p>"
 
+    def test_fomc_ignores_next_year_footnote_and_invalidates_old_decision(self):
+        self.now = dt.datetime(2026, 12, 15, 2, tzinfo=market.CN_TZ)
+        self.state = {"version": 2, "events": {
+            "美联储决议": self._event("2027-01-27T03:00:00+08:00", self.now),
+        }}
+        page = self.fomc_page + """
+            <h4>2027 FOMC Meetings</h4>
+            <div>January</div><div>26-27</div>
+            <div>March 16-17*</div>
+            <p>Note: A two-day meeting is scheduled for January 25-26, 2028.</p>
+        """
+        with patch.object(market, "fetch_bls_macro_calendar", return_value={}), \
+                patch.object(market, "fetch_market_html", return_value=page):
+            calendar = market.fetch_us_macro_calendar()
+        self.assertEqual(calendar["美联储决议"], dt.datetime(2027, 1, 28, 3, tzinfo=market.CN_TZ))
+        self.assertEqual(market.parse_fomc_calendar(page, calendar["美联储决议"] + dt.timedelta(hours=1)),
+                         dt.datetime(2027, 3, 18, 2, tzinfo=market.CN_TZ))
+
     def test_calendar_dates_are_displayed_without_source_status_annotations(self):
         for status in (
             {"kind": "live"},
@@ -76,7 +94,7 @@ class MacroSourceStatusTests(StoredStateTests):
             "美联储决议": self._event("2026-12-10T03:00:00+08:00", old),
         }}
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()) as bls, \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
         bls.assert_not_called()
         self.assertEqual(
@@ -86,7 +104,7 @@ class MacroSourceStatusTests(StoredStateTests):
 
     def test_fallback_dates_are_never_saved_as_verified_events(self):
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
             repeated = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
@@ -102,11 +120,11 @@ class MacroSourceStatusTests(StoredStateTests):
 
     def test_failed_source_retries_after_short_cooldown_without_refetching_fomc(self):
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             market.fetch_us_macro_calendar()
         self.now += dt.timedelta(minutes=31)
         with patch.object(market, "fetch_bls_macro_calendar", return_value=self._bls()), \
-                patch.object(market, "fetch_us_macro_page", side_effect=AssertionError("fresh FOMC refetched")):
+                patch.object(market, "fetch_market_html", side_effect=AssertionError("fresh FOMC refetched")):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertNotIn("备用", lines)
@@ -120,7 +138,7 @@ class MacroSourceStatusTests(StoredStateTests):
             "CPI": self._event("2026-11-10T21:30:00+08:00", old),
         }}
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertIn("非农/失业率 11-06 21:30 | CPI 11-10 21:30", lines)
@@ -132,7 +150,7 @@ class MacroSourceStatusTests(StoredStateTests):
     def test_partial_bls_response_does_not_verify_missing_cpi(self):
         partial = {"非农": self._bls()["非农"]}
         with patch.object(market, "fetch_bls_macro_calendar", return_value=partial), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertIn("非农/失业率 11-06 21:30 | CPI 11-10 21:30", lines)
@@ -148,7 +166,7 @@ class MacroSourceStatusTests(StoredStateTests):
             "failed_at": self.now.isoformat(),
         }
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertIn("美联储决议 12-10 03:00", lines)
@@ -165,7 +183,7 @@ class MacroSourceStatusTests(StoredStateTests):
             "captured_at": self.now.isoformat(),
         }
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertIn("非农/失业率 11-06 21:30 | CPI 11-10 21:30", lines)
@@ -179,7 +197,7 @@ class MacroSourceStatusTests(StoredStateTests):
             ),
         }}
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page):
+                patch.object(market, "fetch_market_html", return_value=self.fomc_page):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertIn("非农/失业率 11-06 21:30 | CPI 11-10 21:30", lines)
@@ -190,7 +208,7 @@ class MacroSourceStatusTests(StoredStateTests):
         self.now = dt.datetime(2026, 12, 4, 23, 31, tzinfo=market.CN_TZ)
         with (
             patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()),
-            patch.object(market, "fetch_us_macro_page", return_value=self.fomc_page),
+            patch.object(market, "fetch_market_html", return_value=self.fomc_page),
         ):
             calendar = market.fetch_us_macro_calendar()
         self.assertEqual(calendar["非农"], dt.datetime(2027, 1, 8, 21, 30, tzinfo=market.CN_TZ))
@@ -206,7 +224,7 @@ class MacroSourceStatusTests(StoredStateTests):
     def test_no_fallback_or_history_is_displayed_as_unavailable(self):
         self.now = dt.datetime(2027, 1, 14, 12, 0, tzinfo=market.CN_TZ)
         with patch.object(market, "fetch_bls_macro_calendar", side_effect=TimeoutError()), \
-                patch.object(market, "fetch_us_macro_page", side_effect=TimeoutError()):
+                patch.object(market, "fetch_market_html", side_effect=TimeoutError()):
             calendar = market.fetch_us_macro_calendar()
         lines = "\n".join(market.us_macro_calendar_lines(calendar))
         self.assertIn("非农/失业率 暂不可用", lines)
@@ -216,6 +234,20 @@ class MacroSourceStatusTests(StoredStateTests):
 
 class StakingFreshnessTests(StoredStateTests):
     metrics = {"total": 43948738.0, "percent": 35.0, "apr": 2.5}
+
+    def test_validator_queue_rejects_stale_or_future_page(self):
+        for age in (0, 90000, -600):
+            page = (f'<small data-last-updated="{self.now.timestamp() - age}"></small>'
+                    '<span>Staked ETH: </span><span>44.6M (36.45%)</span>'
+                    '<span>APR: </span><span>2.44%</span>')
+            with self.subTest(age=age), patch.object(market, "fetch_market_html", return_value=page):
+                if age:
+                    with self.assertRaises(ValueError):
+                        market.fetch_eth_staking_metrics()
+                else:
+                    metrics = market.fetch_eth_staking_metrics()
+                    self.assertEqual(metrics["total"], 44600000)
+                    self.assertEqual(metrics["source_updated_at"], self.now)
 
     def _save_metrics(self, metrics=None):
         market.save_eth_staking_snapshot(self.now.date().isoformat(), metrics or self.metrics)
