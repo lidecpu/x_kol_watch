@@ -140,16 +140,8 @@ jobs:
               echo "::error::Select a single public delivery mode, max_kols=0 and a send_once_key."
               exit 1
             fi
-            if [ "${{ inputs.public_kol_only }}" = "true" ]; then
-              echo "mode=public-kol-only; market page skipped"
-              exit 0
-            fi
-            cmd=(python x_kol_daily.py --market-only --send)
-            mode="market-before-public-kol"
-            # Keep the existing Worker date key for market deduplication.
-            if ! [[ "$SEND_ONCE_KEY" =~ ^[0-9]{8}:24h:full$ ]]; then
-              SEND_ONCE_KEY="public-market:$SEND_ONCE_KEY"
-            fi
+            echo "Validated public delivery; no separate market send"
+            exit 0
           elif [ "${{ inputs.scan_kol }}" = "true" ]; then
             if [ "${{ inputs.send_kol }}" = "true" ]; then
               cmd=(python x_kol_daily.py --send)
@@ -254,23 +246,25 @@ jobs:
             echo "::warning title=X KOL partial scan::$scan_error_count KOL scan(s) failed; see job summary"
           fi
 
-      - name: Translate and send complete public KOL report
+      - name: Prepare and send numbered public report
         if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
+        shell: bash
         run: |
+          options=()
+          if [ "${{ inputs.public_kol_delivery }}" = "true" ]; then
+            options+=(--with-market)
+          fi
           python -B -u x_kol_daily.py --public-kol --public-retry --send \
             --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \
-            --telegram-per-kol 8 --telegram-style digest
+            --telegram-per-kol 8 --telegram-style digest "${options[@]}"
           python -B - <<'PY'
           import json, os
           from pathlib import Path
           state = json.loads(Path("cache/sent.json").read_text(encoding="utf-8"))
           record = state["sent"].get("public-kol:" + os.environ["SEND_ONCE_KEY"])
-          if record:
-              if not record["completed"] or record["completed_chunks"] != record["total_chunks"]:
-                  raise SystemExit("Incomplete public KOL delivery")
-              print("KOL delivery:", record["sent_at"], "messages:", record["completed_chunks"], "posts:", record["rows"])
-          else:
-              print("No selected KOL posts; nothing sent")
+          if not record or not record["completed"] or record["completed_chunks"] != record["total_chunks"]:
+              raise SystemExit("Incomplete public KOL delivery")
+          print("KOL delivery:", record["sent_at"], "messages:", record["completed_chunks"], "posts:", record["rows"])
           PY
 
       - name: Save tweet cache

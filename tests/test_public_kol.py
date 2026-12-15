@@ -562,6 +562,61 @@ class PublicKolTests(unittest.TestCase):
             self.assertNotIn("https:", text)
             self.assertEqual(kol.telegram_report_row_count(text), 1)
 
+    def test_daily_batch_is_ready_before_market_and_kol_are_sent_together(self):
+        roster = [KOLS[0] | {"user_id": "123"}]
+        data = page(post(10) | {"author": {"id": "123", "screen_name": "Alice"}})
+        argv = ["kol", "--public-kol", "--send", "--with-market", "--send-once-key", "20261216:24h:full"]
+        events = []
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+        ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                patch.object(kol, "fetch_public_page", return_value=data), \
+                patch.object(kol, "translate_source_to_zh", side_effect=lambda *_: events.append("translated") or "比特币 ETF 市场消息。"), \
+                patch.object(kol, "fetch_stablecoin_summary", side_effect=lambda: events.append("market") or "加密市场\n总市值 2.1万亿美元"), \
+                patch.object(kol, "telegram_send_chunk", side_effect=events.append), patch.object(kol.time, "sleep"), \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(len(events), 4)
+            self.assertEqual(events[:2], ["translated", "market"])
+            self.assertIn("市场全景 24H | 第1/2页", events[2])
+            self.assertIn("KOL推文 24H | 第2/2页", events[3])
+            self.assertIn("比特币 ETF", events[3])
+            record = kol.load_json(kol.SENT_STATE, {})["sent"]["public-kol:20261216:24h:full"]
+            self.assertEqual(record["completed_chunks"], 2)
+            self.assertEqual(record["rows"], 1)
+
+    def test_combined_delivery_never_sends_a_standalone_market_page_on_failure(self):
+        argv = ["kol", "--public-kol", "--send", "--with-market", "--send-once-key", "failed"]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+        ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=[KOLS[0] | {"user_id": "123"}]), \
+                patch.object(kol, "fetch_public_page", side_effect=error(403)), \
+                patch.object(kol, "fetch_stablecoin_summary", side_effect=AssertionError), \
+                patch.object(kol, "telegram_send_chunk", side_effect=AssertionError), \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            self.assertEqual(kol.main(), 2)
+
+    def test_daily_batch_discloses_small_gaps_and_blocks_large_gaps(self):
+        roster = [{"name": f"Name{i}", "handle": f"@user{i}", "user_id": str(i + 1)} for i in range(10)]
+        for failed in (1, 2):
+            results = [dict(r, status="ok", tweets=[]) for r in roster]
+            results[0]["tweets"] = [kol.public_post(post(10, "user0", text="比特币 ETF 今日市场行情更新"), "@user0", NOW)]
+            for row in results[-failed:]:
+                row.update(status="error", error="http_500")
+            argv = ["kol", "--public-kol", "--send", "--with-market", "--send-once-key", "gap"]
+            with tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+            ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                    patch.object(kol, "scan_public_kols", return_value=results), \
+                    patch.object(kol, "fetch_stablecoin_summary", return_value="加密市场\n总市值 2.1万亿美元"), \
+                    patch.object(kol, "telegram_send_chunk") as send, patch.object(kol.time, "sleep"), \
+                    redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(kol.main(), 0 if failed == 1 else 2)
+                self.assertEqual(send.call_count, 2 if failed == 1 else 0)
+                if failed == 1:
+                    self.assertIn("未完整取得：@user9", send.call_args_list[0].args[0])
+
     def test_partial_or_untranslated_public_report_never_sends(self):
         roster = [KOLS[0] | {"user_id": "123"}]
         data = page(post(10) | {"author": {"id": "123", "screen_name": "Alice"}})

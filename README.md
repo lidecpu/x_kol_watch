@@ -1,6 +1,6 @@
 # X KOL Watch
 
-每天先发送市场全景到 Telegram，再按 `kols.txt` 扫描最近 24 小时的公开 KOL 推文，过滤、翻译并按账号分组发送。
+每天按 `kols.txt` 扫描最近 24 小时的公开 KOL 推文，过滤和翻译后采集市场全景，统一编号、首页在前，连续发送到 Telegram。
 
 这个仓库通过 Cloudflare Worker 定时触发 GitHub Actions，不需要在本地长期挂脚本。
 
@@ -43,7 +43,7 @@ Secret 只填值本身，不要填 `KEY=value` 整行，也不要把 bot 名称�
 
 ### 市场首页和中文 KOL
 
-每日定时启用 `public_kol_delivery`。手动执行整套流程时只勾选该项，保留 `max_kols=0` 并填写唯一的 `send_once_key`。市场页已发、只需重新扫描和补发 KOL 时，只勾选 `public_kol_only` 并沿用原标识。定时首页沿用 `YYYYMMDD:24h:full`，其他手动首页使用 `public-market:` 前缀，KOL 一律使用 `public-kol:` 前缀。公开扫描或翻译未完成时不发 KOL 正文，不影响已发市场页。进度不完整时先核对发送记录，不换新标识重发。
+每日定时启用 `public_kol_delivery`。先扫描、翻译再取市场数据，首页和 KOL 统一编号并连续发送。手动执行整套流程时只勾选该项，保留 `max_kols=0` 并填写唯一的 `send_once_key`。旧任务已发市场页时只勾选 `public_kol_only` 并沿用原标识。两种模式共用 `public-kol:` 防重复标识。全部账号均已尝试且仅有不超过 10% 的可补查缺项时，发送已核验内容并注明缺项。遇到访问限制、连续服务故障、未检查账号、翻译未完成或无正文时不发送孤立首页。发送进度不完整时先核对记录，不换新标识重发。
 
 ### 公开时间线检查
 

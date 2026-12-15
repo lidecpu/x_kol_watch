@@ -6992,7 +6992,7 @@ def scan_public_kols(
 
 PUBLIC_RETRY_ERRORS = {
     "http_404", "http_500", "http_502", "http_503", "http_504", "page_limit",
-    "cursor_loop", "no_progress",
+    "cursor_loop", "no_progress", "no_verified_original",
     "TimeoutError", "URLError", "ConnectionResetError", "IncompleteRead", "RemoteDisconnected",
 }
 
@@ -7164,18 +7164,21 @@ def public_scan_pass(
                           error=error or ("invalid_post" if invalid else "no_verified_original"))
         else:
             result["status"] = "ok"
+        result.pop("halted", None)
+        if stop or failures >= 3:
+            result["halted"] = True
         if checkpoint:
             checkpoint(results)
         label = "public-profile-recheck" if only is not None else "public-recheck" if retrying else "public-kol"
         print(f"[{label} {index}/{len(results)}] {handle} "
               f"{result.get('error', 'ok')} posts={len(result['tweets'])} stage={stage} page={page_number + 1}",
               file=sys.stderr, flush=True)
-        if stop or failures >= 3:
+        if result.get("halted"):
             return True
     return False
 
 
-def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int) -> list[str]:
+def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int, *, offset: int = 0) -> list[str]:
     # Keep authors together within a page. Only a post larger than a page needs splitting.
     budget = TELEGRAM_MESSAGE_LIMIT - 80
     pages = []
@@ -7209,7 +7212,7 @@ def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: in
     if body:
         pages.append((body, count))
     return [
-        f"KOL推文 {hours}H | 第{i}/{len(pages)}页 | 本页 {n}\n\n{text}"
+        f"KOL推文 {hours}H | 第{i + offset}/{len(pages) + offset}页 | 本页 {n}\n\n{text}"
         for i, (text, n) in enumerate(pages, 1)
     ]
 
@@ -7300,7 +7303,14 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     tweets = [row["tweet"] for row in rows]
     stats = {}
     incomplete = bool(errors or pending)
-    if tweets and not args.no_translate and not (deliver and incomplete):
+    # A few temporarily unavailable accounts should not suppress the entire daily digest.
+    partial_delivery = (
+        deliver and bool(errors) and not pending and len(errors) * 10 <= len(results)
+        and not any(r.get("halted") for r in results)
+        and all(reason in PUBLIC_RETRY_ERRORS for reason in errors.values())
+    )
+    blocked = incomplete and not partial_delivery
+    if tweets and not args.no_translate and not (deliver and blocked):
         stats = translate_rows(tweets, args.translate_limit, set(), persist=False)
         checkpoint(results)
     checked = len(results) - len(pending)
@@ -7339,14 +7349,36 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
                       "translation": stats, "report": str(path)}, ensure_ascii=False))
     if args.telegram_preview:
         print(report)
-    if incomplete:
+    if blocked:
         return 2
-    if deliver and content:
+    if deliver:
         if stats.get("failed") or stats.get("deferred") or any(translation_needed(t) for t in tweets):
             print("public KOL delivery stopped: translation incomplete", file=sys.stderr)
             return 2
-        title, body = content[0].split("\n\n", 1)
-        content[0] = f"{title}\n{now:%m-%d %H:%M} | 已查 {checked} 人 | 共 {displayed} 条\n\n{body}"
+        if not content:
+            print("public KOL delivery stopped: no selected posts", file=sys.stderr)
+            return 2
+        status = f"{now:%m-%d %H:%M} | 已查 {checked} 人 | 共 {displayed} 条"
+        if errors:
+            status += "\n部分结果，未完整取得：" + "、".join(errors)
+            print(f"::warning title=KOL部分结果::{'、'.join(errors)}", file=sys.stderr)
+        if args.with_market:
+            summary = fetch_stablecoin_summary()
+            if not summary:
+                raise RuntimeError("market overview is unavailable; combined delivery stopped")
+            content = public_report_pages(blocks, args.hours, args.telegram_group_size, offset=1)
+            market = build_market_report(args.hours, summary, total_pages=len(content) + 1)
+            content.insert(0, market.rstrip() + "\n\nKOL " + status)
+        else:
+            title, body = content[0].split("\n\n", 1)
+            first = f"{title}\n{status}\n\n{body}"
+            if len(split_message(first)) == 1:
+                content[0] = first
+            else:
+                content = public_report_pages(blocks, args.hours, args.telegram_group_size, offset=1)
+                content.insert(0, f"KOL推文 {args.hours}H | 第1/{len(content)+1}页 | 本页 0\n{status}")
+        if any(len(split_message(p)) != 1 or len(p.encode("utf-16-le")) > 8192 for p in content):
+            raise ValueError("report exceeds Telegram page budget; no pages sent")
         delivery = telegram_send_reports_once(content, args)
         print(f"sent groups={delivery['groups']} rows={delivery['rows']}")
     return 0
@@ -7384,6 +7416,7 @@ def main() -> int:
     ap.add_argument("--no-send", action="store_true", help="do not send Telegram after a live scan")
     ap.add_argument("--market-only", action="store_true", help="build only the market overview; never scan KOLs")
     ap.add_argument("--public-kol", action="store_true", help="public timelines; delivery requires --send and --send-once-key")
+    ap.add_argument("--with-market", action="store_true", help="send a single numbered market and public KOL batch")
     ap.add_argument("--public-retry", action="store_true", help="one delayed pass for incomplete public timelines")
     ap.add_argument("--resume-public", help="public preview run ID; retry only incomplete or unvisited accounts")
     ap.add_argument("--send-once-key", default="", help="explicit idempotency key for Telegram sending")
@@ -7407,6 +7440,8 @@ def main() -> int:
     ap.add_argument("--telegram-preview", action="store_true", help="print Telegram compact format")
     ap.add_argument("--dry-run", action="store_true", help="parse config only")
     args = ap.parse_args()
+    if args.with_market and not (args.public_kol and args.send and not args.no_send and not args.dry_run):
+        ap.error("--with-market requires --public-kol --send")
     if args.telegram_style is None:
         args.telegram_style = "digest" if args.public_kol else "list"
     if args.telegram_per_kol is None:
