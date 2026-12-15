@@ -14,6 +14,11 @@ on:
         required: false
         default: false
         type: boolean
+      public_kol_only:
+        description: Send only translated public KOL posts after the market page (reuse its send_once_key)
+        required: false
+        default: false
+        type: boolean
       market_preview:
         description: Build a fresh market preview without sending Telegram
         required: false
@@ -71,8 +76,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      X_AUTH: ${{ inputs.scan_kol && !inputs.public_kol_delivery && secrets.X_AUTH || '' }}
-      X_CT0: ${{ inputs.scan_kol && !inputs.public_kol_delivery && secrets.X_CT0 || '' }}
+      X_AUTH: ${{ inputs.scan_kol && !inputs.public_kol_delivery && !inputs.public_kol_only && secrets.X_AUTH || '' }}
+      X_CT0: ${{ inputs.scan_kol && !inputs.public_kol_delivery && !inputs.public_kol_only && secrets.X_CT0 || '' }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       SEND_ONCE_KEY: ${{ inputs.send_once_key }}
@@ -96,6 +101,7 @@ jobs:
             x-kol-cache-
 
       - name: Restore Playwright browser cache
+        if: ${{ !inputs.public_kol_only }}
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
@@ -116,6 +122,7 @@ jobs:
           exit "$missing"
 
       - name: Install Playwright
+        if: ${{ !inputs.public_kol_only }}
         run: |
           python -m pip install -r requirements.txt
           python -m playwright install chromium
@@ -125,16 +132,24 @@ jobs:
         env:
           MAX_KOLS: ${{ inputs.max_kols || '0' }}
         run: |
-          if [ "${{ inputs.public_kol_delivery }}" = "true" ]; then
-            if [ "${{ inputs.market_preview }}" = "true" ] || [ "${{ inputs.scan_kol }}" = "true" ] || \
+          if [ "${{ inputs.public_kol_delivery }}" = "true" ] || [ "${{ inputs.public_kol_only }}" = "true" ]; then
+            if [ "${{ inputs.public_kol_delivery }}" = "${{ inputs.public_kol_only }}" ] || \
+               [ "${{ inputs.market_preview }}" = "true" ] || [ "${{ inputs.scan_kol }}" = "true" ] || \
                [ "${{ inputs.send_kol }}" = "true" ] || [ "$MAX_KOLS" != "0" ] || \
                ! [[ "$SEND_ONCE_KEY" =~ ^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,100}$ ]]; then
-              echo "::error::Select public_kol_delivery alone, max_kols=0 and a unique send_once_key."
+              echo "::error::Select a single public delivery mode, max_kols=0 and a send_once_key."
               exit 1
+            fi
+            if [ "${{ inputs.public_kol_only }}" = "true" ]; then
+              echo "mode=public-kol-only; market page skipped"
+              exit 0
             fi
             cmd=(python x_kol_daily.py --market-only --send)
             mode="market-before-public-kol"
-            SEND_ONCE_KEY="public-market:$SEND_ONCE_KEY"
+            # Keep the existing Worker date key for market deduplication.
+            if ! [[ "$SEND_ONCE_KEY" =~ ^[0-9]{8}:24h:full$ ]]; then
+              SEND_ONCE_KEY="public-market:$SEND_ONCE_KEY"
+            fi
           elif [ "${{ inputs.scan_kol }}" = "true" ]; then
             if [ "${{ inputs.send_kol }}" = "true" ]; then
               cmd=(python x_kol_daily.py --send)
@@ -240,11 +255,23 @@ jobs:
           fi
 
       - name: Translate and send complete public KOL report
-        if: ${{ success() && inputs.public_kol_delivery }}
+        if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
         run: |
           python -B -u x_kol_daily.py --public-kol --public-retry --send \
             --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \
             --telegram-per-kol 8 --telegram-style digest
+          python -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          state = json.loads(Path("cache/sent.json").read_text(encoding="utf-8"))
+          record = state["sent"].get("public-kol:" + os.environ["SEND_ONCE_KEY"])
+          if record:
+              if not record["completed"] or record["completed_chunks"] != record["total_chunks"]:
+                  raise SystemExit("Incomplete public KOL delivery")
+              print("KOL delivery:", record["sent_at"], "messages:", record["completed_chunks"], "posts:", record["rows"])
+          else:
+              print("No selected KOL posts; nothing sent")
+          PY
 
       - name: Save tweet cache
         if: ${{ always() && inputs.market_preview != true && hashFiles('cache/**') != '' }}
@@ -255,7 +282,7 @@ jobs:
           key: x-kol-cache-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload run diagnostics
-        if: ${{ always() && !inputs.public_kol_delivery }}
+        if: ${{ always() && !inputs.public_kol_delivery && !inputs.public_kol_only }}
         uses: actions/upload-artifact@v7
         with:
           name: x-kol-run-${{ github.run_id }}

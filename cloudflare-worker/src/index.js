@@ -96,6 +96,7 @@ async function triggerGithub(env, source, scheduledDate) {
         ref,
         inputs: {
           send_once_key: sendOnceKey,
+          ...(source === "cron" ? { public_kol_delivery: "true" } : {}),
           scan_kol: "false",
           send_kol: "false",
         },

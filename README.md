@@ -1,12 +1,12 @@
 # X KOL Watch
 
-每天发送市场全景到 Telegram；手动启用 KOL 扫描时，按 `kols.txt` 抓取最近 24 小时推文，英文自动翻译成中文，过滤低信息内容后生成摘要。
+每天先发送市场全景到 Telegram，再按 `kols.txt` 扫描最近 24 小时的公开 KOL 推文，过滤、翻译并按账号分组发送。
 
 这个仓库通过 Cloudflare Worker 定时触发 GitHub Actions，不需要在本地长期挂脚本。
 
 ## 功能
 
-- 每天北京时间 `23:30` 自动发送市场全景，KOL 扫描需手动启用
+- 每天北京时间 `23:30` 自动触发市场首页和中文 KOL 报告
 - 支持在 GitHub Actions 页面手动运行
 - 英文推文自动翻译成中文
 - Telegram 按 KOL 分组发送，长内容自动拆分
@@ -43,7 +43,7 @@ Secret 只填值本身，不要填 `KEY=value` 整行，也不要把 bot 名称�
 
 ### 市场首页和中文 KOL
 
-只勾选 `public_kol_delivery`，保留 `max_kols=0` 并填写唯一的 `send_once_key`。先发送市场首页，再查公开名单、翻译和发送 KOL 正文。两个阶段分别使用 `public-market:` 和 `public-kol:` 前缀记录发送进度。公开扫描缺项、翻译失败或未完成时不发 KOL 正文，已发市场页不受影响。重复操作使用同一标识；进度不完整时先核对发送记录，不换新标识重发。该选项默认关闭，不改变每日市场任务。
+每日定时启用 `public_kol_delivery`。手动执行整套流程时只勾选该项，保留 `max_kols=0` 并填写唯一的 `send_once_key`。市场页已发、只需重新扫描和补发 KOL 时，只勾选 `public_kol_only` 并沿用原标识。定时首页沿用 `YYYYMMDD:24h:full`，其他手动首页使用 `public-market:` 前缀，KOL 一律使用 `public-kol:` 前缀。公开扫描或翻译未完成时不发 KOL 正文，不影响已发市场页。进度不完整时先核对发送记录，不换新标识重发。
 
 ### 公开时间线检查
 
@@ -91,7 +91,7 @@ python x_kol_daily.py --cdp-url "<VERIFIED_LOCAL_CDP_URL>" --max-kols 2 --no-sea
 
 中断以非零退出码结束，已完成账号的推文和脱敏诊断单独保存为 `state/x-scan-incomplete-*.json`，标记 `complete=false`，列出中断阶段、账号、可观测的 HTTP 状态和未处理账号。文件不保存 Cookie、页面正文样本或已配置的凭据。中断结果不写入正式推文缓存、账号状态或报告，也不发送 Telegram；GitHub Actions 会通过现有诊断工件上传规则收集该文件。若磁盘写入失败，只记录脱敏错误类型，仍保持原始中断失败状态。
 
-这些处理用于保留证据和避免把失败当成功，不绕过 Cloudflare 验证，也不改变仅发送市场全景的定时流程。
+这些处理用于保留证据和避免把失败当成功，不绕过 Cloudflare 验证。定时任务使用公开时间线，不使用浏览器登录扫描。
 
 ### Cloudflare 浏览器只读探针
 
@@ -120,7 +120,7 @@ python x_kol_daily.py --cloudflare-cdp-probe --cookie-cdp-url "<VERIFIED_LOCAL_C
 `cloudflare-worker/` 是触发 GitHub Actions 的 Worker：
 
 - `wrangler.toml` 配置 Worker 名称和北京时间 `23:30` 对应的 UTC cron：`30 15 * * *`
-- `src/index.js` 在定时触发时调用 GitHub Actions `workflow_dispatch`
+- `src/index.js` 定时触发时传入 `public_kol_delivery=true`，手动 `POST` 仍只发送市场全景。
 - Worker 会忽略超过 24 小时且没有 job 的孤立排队运行，并传入按北京时间日期生成的稳定 `send_once_key`，避免旧运行恢复后重复发送 Telegram
 - Worker Secret 需要配置 `GITHUB_TOKEN` 和 `RUN_KEY`
 - `GET` 仅用于健康检查；手动触发必须使用 `POST` 并通过 `X-Run-Key` 请求头传递 `RUN_KEY`

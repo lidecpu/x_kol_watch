@@ -7,7 +7,7 @@ const env = {
   GITHUB_TOKEN: "test-github-token",
 };
 
-test("scheduled events dispatch only the market report with the scheduled Beijing date", async (t) => {
+test("scheduled events dispatch market and public KOL delivery with the Beijing date", async (t) => {
   const requests = [];
   const pending = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -31,6 +31,7 @@ test("scheduled events dispatch only the market report with the scheduled Beijin
   assert.equal(payload.ref, "main");
   assert.deepEqual(payload.inputs, {
     send_once_key: "20261108:24h:full",
+    public_kol_delivery: "true",
     scan_kol: "false",
     send_kol: "false",
   });
@@ -102,6 +103,7 @@ test("authenticated manual requests still dispatch the production workflow", asy
   assert.match(payload.inputs.send_once_key, /^\d{8}:24h:full$/);
   assert.equal(payload.inputs.scan_kol, "false");
   assert.equal(payload.inputs.send_kol, "false");
+  assert.equal(payload.inputs.public_kol_delivery, undefined);
 });
 
 test("health checks and unauthorized requests never dispatch workflows", async (t) => {
