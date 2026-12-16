@@ -7200,14 +7200,24 @@ def public_scan_pass(
     return False
 
 
+def circled_kol_number(number: int) -> str:
+    # Unicode has single circled numbers up to 50, in three separate ranges.
+    for start, end, first in ((1, 20, "①"), (21, 35, "㉑"), (36, 50, "㊱")):
+        if start <= number <= end:
+            return chr(ord(first) + number - start)
+    return "".join("⓪①②③④⑤⑥⑦⑧⑨"[int(digit)] for digit in str(number))
+
+
 def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int, *, offset: int = 0) -> list[str]:
     # Keep authors together within a page. Only a post larger than a page needs splitting.
     budget = TELEGRAM_MESSAGE_LIMIT - 80
     pages = []
     body = ""
     count = 0
-    for block in blocks:
+    for author_number, block in enumerate(blocks, 1):
         title = block["title"]
+        if title:
+            title = f"{circled_kol_number(author_number)} {title}"
         for index, section in enumerate(block["sections"]):
             heading = f"{title}\n" if title and not index else ""
             if body and (len(body) + 2 + len(heading) + len(section) > budget
@@ -7353,8 +7363,9 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         header.append("未检查：" + "、".join(pending))
     blocks = telegram_kol_blocks(rows, args.telegram_chars, args.telegram_style)
     displayed = sum(b["count"] for b in blocks)
+    displayed_authors = len({row["handle"].lower() for row in rows if tweet_body(row["tweet"], args.telegram_chars)})
     mode = "精华" if args.telegram_mode == "focus" else "完整"
-    header.insert(2, f"{mode}版展示 {displayed} 条 | 来源 FxEmbed")
+    header.insert(2, f"{mode}版展示 {displayed} 条 | {displayed_authors} 位 KOL | 来源 FxEmbed")
     pages = split_message("\n".join(header))
     content = public_report_pages(blocks, args.hours, args.telegram_group_size)
     pages.extend(content)
@@ -7380,7 +7391,7 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         if not content:
             print("public KOL delivery stopped: no selected posts", file=sys.stderr)
             return 2
-        status = f"{now:%m-%d %H:%M} | 已查 {checked} 人 | 共 {displayed} 条"
+        status = f"{now:%m-%d %H:%M} | 已查 {checked} 人 | 展示 {displayed_authors} 人 | 共 {displayed} 条"
         if errors:
             status += "\n部分结果，未完整取得：" + "、".join(errors)
             print(f"::warning title=KOL部分结果::{'、'.join(errors)}", file=sys.stderr)

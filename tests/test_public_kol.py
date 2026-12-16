@@ -545,10 +545,39 @@ class PublicKolTests(unittest.TestCase):
         pages = kol.public_report_pages(kol.telegram_kol_blocks(rows, 0, "digest"), 24, 0)
         self.assertEqual(len(pages), 2)
         self.assertTrue(all(p.count("@Alice") == 1 for p in pages))
+        self.assertIn("① Alice @Alice\n", pages[0])
+        self.assertIn("① Alice @Alice（续）\n", pages[1])
         self.assertIn("12-15 01:59", pages[0])
         self.assertIn("12-14 23:36", pages[1])
         self.assertIn("续", pages[1])
         self.assertEqual([kol.telegram_report_row_count(p) for p in pages], [2, 1])
+
+    def test_number_only_displayed_authors_across_market_and_kol_pages(self):
+        rows = [
+            {"name": name, "handle": handle, "tweet": kol.public_post(
+                post(i + 1, handle[1:], text=text), handle, NOW)}
+            for i, (name, handle, text) in enumerate([
+                ("零下二度", "@jackli727", "第一条市场消息"),
+                ("零下二度", "@jackli727", "另一条市场消息"),
+                ("不展示", "@empty", "https://example.org"),
+                ("OpenAI", "@OpenAI", "第二位作者的消息"),
+            ])
+        ]
+        blocks = kol.telegram_kol_blocks(rows, 0, "digest")
+        pages = kol.public_report_pages(blocks, 24, 2, offset=1)
+        self.assertEqual(len(pages), 2)
+        self.assertIn("第2/3页", pages[0])
+        self.assertEqual(pages[0].count("① 零下二度 @jackli727"), 1)
+        self.assertIn("② OpenAI @OpenAI", pages[1])
+        self.assertNotIn("@empty", "".join(pages))
+
+    def test_circled_numbers_cover_entire_roster(self):
+        blocks = [{"title": f"KOL{i}", "sections": ["正文"], "count": 1} for i in range(1, 66)]
+        pages = kol.public_report_pages(blocks, 24, 20)
+        for n, label in ((1, "①"), (20, "⑳"), (21, "㉑"), (35, "㉟"),
+                         (36, "㊱"), (50, "㊿"), (51, "⑤①"), (65, "⑥⑤")):
+            self.assertIn(f"{label} KOL{n}\n", "\n".join(pages))
+        self.assertEqual(sum(kol.telegram_report_row_count(p) for p in pages), 65)
 
     def test_oversized_section_is_split_without_loss(self):
         blocks = [{"title": "", "sections": ["x" * 5000], "count": 1}]
