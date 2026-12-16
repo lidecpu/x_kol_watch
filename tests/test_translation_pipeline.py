@@ -5,6 +5,24 @@ import x_kol_daily as kol
 
 
 class TranslationDetectionTests(unittest.TestCase):
+    def test_retry_only_the_chunk_with_changed_protected_values(self):
+        first = "A wallet unstaked 246,837.9 $SOL ($13.62M)."
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[
+            "该钱包解除 ZXQ0QXZ（ZXQ1QXZ）质押，ZXQ0QXZ 仍在钱包内。",
+            "该钱包解除 [[KOL0]]（[[KOL1]]）质押，仍在钱包内。",
+        ]) as translate:
+            text = kol.translate_source_to_zh(first, "auto")
+        self.assertEqual(text, "该钱包解除 246,837.9枚 SOL（$13.62M）质押，仍在钱包内。")
+        self.assertEqual(translate.call_count, 2)
+        self.assertIn("[[KOL0]]", translate.call_args.args[0])
+        self.assertNotIn("246,837", translate.call_args.args[0])
+
+    def test_no_retry_if_translator_returns_an_http_error(self):
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=TimeoutError) as translate, \
+                self.assertRaises(TimeoutError):
+            kol.translate_source_to_zh("A wallet transferred 700 $BTC.", "auto")
+        self.assertEqual(translate.call_count, 1)
+
     def test_quantities_prices_and_tickers_survive_translation(self):
         text = ("Moved 700 $BTC ($32.76M), 7,578 $ETH and 1.17M $SOL, up +2.5%. "
                 "Opened a $9.02M $BTC long. In 2026 $BTC rose. Skydive launched.")

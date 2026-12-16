@@ -5550,6 +5550,7 @@ FINANCIAL_TOKEN = re.compile(
     r"|(?<![\w@])@[A-Za-z0-9_]{1,32}\b"
 )
 TRANSLATION_MARKER = re.compile(r"ZXQ(\d+)QXZ", re.IGNORECASE)
+ALTERNATE_MARKER = re.compile(r"\[\[KOL(\d+)\]\]", re.IGNORECASE)
 
 
 def financial_literal(match: re.Match[str]) -> str:
@@ -5589,17 +5590,26 @@ def translate_source_to_zh(translation_source: str, source_language: str) -> str
         literals.append(financial_literal(match))
         return f"ZXQ{len(literals) - 1}QXZ"
 
-    if TRANSLATION_MARKER.search(translation_source):
+    if TRANSLATION_MARKER.search(translation_source) or ALTERNATE_MARKER.search(translation_source):
         raise ValueError("reserved translation marker in source")
     masked = FINANCIAL_TOKEN.sub(protect, translation_source)
-    translated = "\n\n".join(
-        translate_chunk_to_zh(chunk, source_language) for chunk in split_translation_source(masked)
-    )
-    # Translation may reorder clauses, but must return every protected value exactly once.
-    markers = TRANSLATION_MARKER.findall(translated)
-    if sorted(markers) != sorted(map(str, range(len(literals)))):
-        raise ValueError("translation changed protected values")
-    return TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated)
+    parts = []
+    for chunk in split_translation_source(masked):
+        expected = sorted(TRANSLATION_MARKER.findall(chunk))
+        translated = translate_chunk_to_zh(chunk, source_language)
+        if sorted(TRANSLATION_MARKER.findall(translated)) != expected:
+            # A translator can repeat a placeholder as a pronoun. Retry only the
+            # affected chunk, never guessing which occurrence should be removed.
+            alternate = TRANSLATION_MARKER.sub(lambda m: f"[[KOL{m[1]}]]", chunk)
+            translated = translate_chunk_to_zh(alternate, source_language)
+            if TRANSLATION_MARKER.search(translated):
+                raise ValueError("unexpected translation marker")
+            translated = ALTERNATE_MARKER.sub(lambda m: f"ZXQ{m[1]}QXZ", translated)
+        if (not translated.strip() or ALTERNATE_MARKER.search(translated)
+                or sorted(TRANSLATION_MARKER.findall(translated)) != expected):
+            raise ValueError("translation changed protected values")
+        parts.append(TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated))
+    return "\n\n".join(parts)
 
 
 def translate_to_zh(text: str) -> str:
