@@ -179,13 +179,51 @@ class PublicKolTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, 1)
                 self.assertEqual(rows[0]["error"], reason)
 
-    def test_auto_retry_never_restarts_after_restriction_or_service_outage(self):
-        for codes in ([404, 403], [401], [429], [500, 500, 500]):
+    def test_auto_retry_never_restarts_after_restriction(self):
+        for codes in ([404, 403], [401], [429], [500, 500, 403]):
             with self.subTest(codes=codes), patch.object(kol, "fetch_public_page", side_effect=map(error, codes)), \
                     patch.object(kol, "fetch_public_profile", side_effect=AssertionError), \
                     patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
                 rows = kol.scan_public_kols(KOLS, NOW, 24, 0, retry=True)
                 self.assertEqual(rows[-1]["status"], "unvisited")
+
+    def test_daily_500_sequence_resumes_unvisited_then_rechecks_failures(self):
+        failed = {30, 38, 41, 42, 44, 49, 50, 52, 53, 54}
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 66)]
+        calls = []
+
+        def fetch(handle, cursor):
+            i = int(handle.split(":")[1])
+            first = i not in calls
+            calls.append(i)
+            if i in failed and first:
+                raise error(500)
+            return page(post(i) | {"author": {"screen_name": f"user{i}", "id": str(i)}})
+
+        with patch.object(kol, "fetch_public_page", side_effect=fetch), \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual(calls, list(range(1, 66)) + sorted(failed))
+        self.assertTrue(any(c.args[0] >= 60 for c in sleep.call_args_list))
+        self.assertTrue(all(r["status"] == "ok" and len(r["tweets"]) == 1 for r in rows))
+        self.assertFalse(any(r.get("halted") for r in rows))
+
+    def test_persistent_outage_is_bounded_and_leaves_unsent_accounts(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 10)]
+        with patch.object(kol, "fetch_public_page", side_effect=TimeoutError) as fetch, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual(fetch.call_count, 6)
+        self.assertTrue(rows[5]["halted"])
+        self.assertEqual(rows[6]["status"], "unvisited")
+
+    def test_access_denied_after_cooldown_prevents_all_retries(self):
+        with patch.object(kol, "fetch_public_page", side_effect=[error(500), error(502), error(503), error(429)]) as fetch, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(KOLS, NOW, 24, 0, retry=True)
+        self.assertEqual(fetch.call_count, 4)
+        self.assertTrue(rows[-1]["halted"])
+        self.assertEqual(rows[-1]["error"], "http_429")
 
     def test_retry_is_bounded_and_checks_author_id(self):
         profile = {"code": 200, "user": {"id": "123", "screen_name": "Alice", "protected": False}}

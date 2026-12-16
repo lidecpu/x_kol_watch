@@ -6968,7 +6968,7 @@ def scan_public_kols(
             raise ValueError("public account ID changed; start a fresh scan")
         if kol.get("user_id"):
             result["user_id"] = kol["user_id"]
-    stopped = public_scan_pass(results, now, hours, limit, checkpoint)
+    stopped = public_scan_pass(results, now, hours, limit, checkpoint, allow_cooldown=retry)
     if stopped or not retry:
         return results
     eligible = [r for r in results if r.get("error") in PUBLIC_RETRY_ERRORS]
@@ -6990,21 +6990,24 @@ def scan_public_kols(
     return results
 
 
-PUBLIC_RETRY_ERRORS = {
-    "http_404", "http_500", "http_502", "http_503", "http_504", "page_limit",
-    "cursor_loop", "no_progress", "no_verified_original",
+PUBLIC_TRANSIENT_ERRORS = {
+    "http_500", "http_502", "http_503", "http_504",
     "TimeoutError", "URLError", "ConnectionResetError", "IncompleteRead", "RemoteDisconnected",
+}
+PUBLIC_RETRY_ERRORS = PUBLIC_TRANSIENT_ERRORS | {
+    "http_404", "page_limit", "cursor_loop", "no_progress", "no_verified_original",
 }
 
 
 def public_scan_pass(
     results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
     checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool = False,
-    only: set[str] | None = None,
+    only: set[str] | None = None, allow_cooldown: bool = False,
 ) -> bool:
     """Return True if access restrictions or a service outage halted the pass."""
     cutoff = (now.timestamp() - hours * 3600) * 1000
     failures = 0
+    transient_streak = 0
     for index, result in enumerate(results, 1):
         if result["status"] == "ok" or (retrying and result.get("error") not in PUBLIC_RETRY_ERRORS):
             continue
@@ -7056,7 +7059,7 @@ def public_scan_pass(
                 if code != 200 or not isinstance(data.get("results"), list):
                     raise ValueError("invalid timeline")
                 result["pages_read"] += 1
-                failures = 0
+                failures = transient_streak = 0
                 page_times = []
                 seen_before = len(seen)
                 for row in data["results"]:
@@ -7165,7 +7168,11 @@ def public_scan_pass(
         else:
             result["status"] = "ok"
         result.pop("halted", None)
-        if stop or failures >= 3:
+        transient_streak = transient_streak + 1 if error in PUBLIC_TRANSIENT_ERRORS else 0
+        # One pause during the first pass only. Keep completed accounts and defer
+        # the failed ones to the existing recheck, without resetting the window.
+        pause = allow_cooldown and not stop and transient_streak >= 3
+        if stop or (failures >= 3 and not pause):
             result["halted"] = True
         if checkpoint:
             checkpoint(results)
@@ -7175,6 +7182,11 @@ def public_scan_pass(
               file=sys.stderr, flush=True)
         if result.get("halted"):
             return True
+        if pause:
+            print(f"[public-cooldown] after={index} reason={error} wait=90s", file=sys.stderr, flush=True)
+            time.sleep(90)
+            allow_cooldown = False
+            failures = transient_streak = 0
     return False
 
 
