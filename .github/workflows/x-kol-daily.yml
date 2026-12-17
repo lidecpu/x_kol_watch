@@ -140,8 +140,17 @@ jobs:
               echo "::error::Select a single public delivery mode, max_kols=0 and a send_once_key."
               exit 1
             fi
-            echo "Validated public delivery; no separate market send"
-            exit 0
+            if [ "${{ inputs.public_kol_delivery }}" = "true" ]; then
+              cmd=(python x_kol_daily.py --market-only --send)
+              mode="market-before-public-kol"
+              MARKET_SEND_ONCE_KEY="$SEND_ONCE_KEY"
+              if ! [[ "$MARKET_SEND_ONCE_KEY" =~ ^[0-9]{8}:24h:full$ ]]; then
+                MARKET_SEND_ONCE_KEY="public-market:$MARKET_SEND_ONCE_KEY"
+              fi
+            else
+              echo "mode=public-kol-only; market page already sent"
+              exit 0
+            fi
           elif [ "${{ inputs.scan_kol }}" = "true" ]; then
             if [ "${{ inputs.send_kol }}" = "true" ]; then
               cmd=(python x_kol_daily.py --send)
@@ -164,7 +173,9 @@ jobs:
               mode="market-only"
             fi
           fi
-          if [ -n "$SEND_ONCE_KEY" ]; then
+          if [ "$mode" = "market-before-public-kol" ]; then
+            cmd+=(--send-once-key "$MARKET_SEND_ONCE_KEY")
+          elif [ -n "$SEND_ONCE_KEY" ]; then
             cmd+=(--send-once-key "$SEND_ONCE_KEY")
           fi
           echo "mode=$mode"
@@ -248,15 +259,10 @@ jobs:
 
       - name: Prepare and send numbered public report
         if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
-        shell: bash
         run: |
-          options=()
-          if [ "${{ inputs.public_kol_delivery }}" = "true" ]; then
-            options+=(--with-market)
-          fi
           python -B -u x_kol_daily.py --public-kol --public-retry --send \
             --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \
-            --telegram-per-kol 8 --telegram-style digest "${options[@]}"
+            --telegram-per-kol 8 --telegram-style digest
           python -B - <<'PY'
           import json, os
           from pathlib import Path
