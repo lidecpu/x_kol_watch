@@ -4861,8 +4861,20 @@ def ensure_scan_deliverable(
         )
 
 
+def normalize_tweet_newlines(text: str) -> str:
+    # Decode only newline escapes, before URL removal can consume the next word.
+    if r"\n" not in text:
+        return text
+    # Resolve paragraph breaks and CRLF before a label like X: can look like a drive.
+    text = re.sub(r"\\{1,2}[rn]\\{1,2}n", "\n", text)
+    return re.sub(
+        r"(?P<path>(?<!\w)[A-Za-z]:\\\S+)|\\{1,2}n",
+        lambda match: match["path"] or "\n", text,
+    )
+
+
 def normalize_translation_source(text: str) -> str:
-    return unicodedata.normalize("NFKC", text)
+    return normalize_tweet_newlines(unicodedata.normalize("NFKC", text))
 
 
 def translation_signal_text(text: str) -> str:
@@ -5643,6 +5655,7 @@ URL_RE = re.compile(
 
 
 def clean_report_text(text: str) -> str:
+    text = normalize_tweet_newlines(text)
     replacements = {
         "It's unwise to fade $MSTR": "不宜看空 $MSTR",
         "He's down 709K at the moment. Track this whale with Hyperbot:": "该鲸鱼目前浮亏约 70.9 万美元：",

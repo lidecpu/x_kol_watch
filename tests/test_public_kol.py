@@ -539,6 +539,26 @@ class PublicKolTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "mismatch"):
                 kol.main()
 
+    def test_escaped_newlines_in_original_and_translation_do_not_leak_into_digest(self):
+        first = kol.public_post(post(text=r"行情\n\n上涨 https://example.org/x\n\n后续消息"), "@Alice", NOW)
+        second = kol.public_post(post(60, text="Market news"), "@Alice", NOW)
+        second["translation_zh"] = r"比特币\r\n上涨\\n\\n至 $50,000 🚀"
+        rows = [dict(name="Alice", handle="@Alice", tweet=t) for t in (first, second)]
+        page, = kol.public_report_pages(kol.telegram_kol_blocks(rows, 0, "digest"), 24, 0)
+        self.assertIn("行情 上涨 后续消息\n\n12-15 01:59  比特币 上涨 至 $50,000 🚀", page)
+        self.assertEqual(kol.telegram_report_row_count(page), 2)
+
+    def test_escaped_newlines_end_links_before_translation(self):
+        _, source, _ = kol.translation_request(r"Market update https://example.org/x\n\nBitcoin rose today.")
+        self.assertEqual(source.split(), ["Market", "update", "Bitcoin", "rose", "today."])
+
+    def test_newline_cleanup_preserves_windows_paths(self):
+        self.assertEqual(kol.tweet_body({"text": r"路径 C:\news\notes"}, 0), r"路径 C:\news\notes")
+
+    def test_single_letter_label_is_not_a_drive_path(self):
+        text = r"X:\n\n消息 C:\news\notes\r\n下一段"
+        self.assertEqual(kol.tweet_body({"text": text}, 0), r"X: 消息 C:\news\notes 下一段")
+
     def test_author_only_once_per_page_with_date_and_continuation(self):
         rows = [{"name": "Alice", "handle": "@Alice", "tweet": kol.public_post(
             post(age, text="正文" * 800), "@Alice", NOW)} for age in (30, 60, 8640)]
