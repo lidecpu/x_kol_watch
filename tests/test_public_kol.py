@@ -629,6 +629,35 @@ class PublicKolTests(unittest.TestCase):
             self.assertNotIn("https:", text)
             self.assertEqual(kol.telegram_report_row_count(text), 1)
 
+    def test_daily_delivery_finishes_slow_translations_beyond_preview_budget(self):
+        roster = [dict(name=f"Name{i}", handle=f"@user{i}", user_id=str(i + 1)) for i in range(65)]
+        results = [dict(r, status="ok", tweets=[]) for r in roster]
+        for i in range(195):
+            user = results[i % 48]
+            text = f"Bitcoin ETF market update number {i}" if i < 150 else f"比特币市场行情更新第{i}条"
+            user["tweets"].append(kol.public_post(post(i + 1, user["handle"][1:], text=text), user["handle"], NOW))
+
+        elapsed = 0.0
+
+        def advance_batch(_):
+            nonlocal elapsed
+            elapsed += 2.665  # 45 batches (90 translations) in 119.9 seconds.
+
+        argv = ["kol", "--public-kol", "--send", "--send-once-key", "slow", "--telegram-per-kol", "8"]
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+        ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                patch.object(kol, "scan_public_kols", return_value=results), \
+                patch.object(kol, "translate_source_to_zh", return_value="比特币 ETF 市场动态"), \
+                patch.object(kol.time, "monotonic", lambda: elapsed), patch.object(kol.time, "sleep", advance_batch), \
+                patch.object(kol, "telegram_send_chunk"), redirect_stderr(io.StringIO()), redirect_stdout(output):
+            self.assertEqual(kol.main(), 0, output.getvalue())
+            record = kol.load_json(kol.SENT_STATE, {})["sent"]["public-kol:slow"]
+            self.assertTrue(record["completed"])
+            self.assertEqual(record["rows"], 195)
+            self.assertEqual(sum("translation_zh" in t for r in results for t in r["tweets"]), 150)
+
     def test_daily_batch_is_ready_before_market_and_kol_are_sent_together(self):
         roster = [KOLS[0] | {"user_id": "123"}]
         data = page(post(10) | {"author": {"id": "123", "screen_name": "Alice"}})

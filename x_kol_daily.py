@@ -163,6 +163,7 @@ TRANSLATION_RETRIES = 1
 TRANSLATION_HTTP_TIMEOUT_SECONDS = 12
 TRANSLATION_WORKERS = 2
 TRANSLATION_TOTAL_BUDGET_SECONDS = 120.0
+PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS = 15 * 60
 TRANSLATION_BATCH_PAUSE_SECONDS = 0.25
 LEGACY_TRANSLATION_LIMIT = 4500
 TRANSLATION_VERSION = 3
@@ -5303,6 +5304,7 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
 
 def translate_rows(
     rows: list[dict[str, Any]], limit: int, priority_ids: set[str], *, persist: bool,
+    budget_seconds: float = TRANSLATION_TOTAL_BUDGET_SECONDS,
 ) -> dict[str, int]:
     priority_needed = sum(
         1
@@ -5348,7 +5350,7 @@ def translate_rows(
         pending["rows"].append(row)
 
     pending_items = list(pending_by_key.values())
-    translation_budget = RecoveryBudget(TRANSLATION_TOTAL_BUDGET_SECONDS)
+    translation_budget = RecoveryBudget(budget_seconds)
     processed_items = 0
     with ThreadPoolExecutor(max_workers=TRANSLATION_WORKERS) as executor:
         for offset in range(0, len(pending_items), TRANSLATION_WORKERS):
@@ -7343,7 +7345,9 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     )
     blocked = incomplete and not partial_delivery
     if tweets and not args.no_translate and not (deliver and blocked):
-        stats = translate_rows(tweets, args.translate_limit, set(), persist=False)
+        # A daily delivery needs every selected post translated before its first page can be sent.
+        budget = PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS if deliver else TRANSLATION_TOTAL_BUDGET_SECONDS
+        stats = translate_rows(tweets, args.translate_limit, set(), persist=False, budget_seconds=budget)
         checkpoint(results)
     checked = len(results) - len(pending)
     active = sum(bool(r["tweets"]) for r in results)
