@@ -166,7 +166,7 @@ TRANSLATION_TOTAL_BUDGET_SECONDS = 120.0
 PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS = 15 * 60
 TRANSLATION_BATCH_PAUSE_SECONDS = 0.25
 LEGACY_TRANSLATION_LIMIT = 4500
-TRANSLATION_VERSION = 3
+TRANSLATION_VERSION = 4
 # Keep the encoded GET request below Google's practical URL limit.
 TRANSLATION_CHUNK_LIMIT = 1600
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
@@ -5524,8 +5524,11 @@ def translate_chunk_to_zh(text: str, source_language: str) -> str:
                     )
                 else:
                     translation = data[0] if isinstance(data, list) and data else ""
-                if translation:
-                    return str(translation).strip()
+                    # Auto-detection may return [[translated text, source language]].
+                    if isinstance(translation, list) and translation:
+                        translation = translation[0]
+                if isinstance(translation, str) and translation.strip():
+                    return translation.strip()
                 raise ValueError("empty translation response")
             except urllib.error.HTTPError as exc:
                 last_error = exc

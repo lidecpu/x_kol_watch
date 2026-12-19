@@ -1,3 +1,5 @@
+import io
+import json
 import unittest
 from unittest.mock import patch
 
@@ -5,6 +7,27 @@ import x_kol_daily as kol
 
 
 class TranslationDetectionTests(unittest.TestCase):
+    def test_fallback_keeps_only_translation_text_in_telegram(self):
+        for payload in ([['语言 en\n市场更新', 'en']], ['语言 en\n市场更新'], [['语言 en\n市场更新', 'fr']]):
+            with self.subTest(payload=payload), patch.object(kol, 'TRANSLATION_RETRIES', 0), patch.object(
+                kol.urllib.request, 'urlopen', side_effect=[TimeoutError(), io.BytesIO(json.dumps(payload).encode())]
+            ):
+                translated = kol.translate_source_to_zh('Market news', 'auto')
+                self.assertEqual(translated, '语言 en\n市场更新')
+                self.assertEqual(kol.tweet_body({'translation_zh': translated}, 0), '语言 en 市场更新')
+
+    def test_fallback_rejects_non_text_instead_of_stringifying_it(self):
+        for payload in ([[None, 'en']], [[[], 'en']], [{'language': 'en'}], [['  ', 'en']]):
+            with self.subTest(payload=payload), patch.object(kol, 'TRANSLATION_RETRIES', 0), patch.object(
+                kol.urllib.request, 'urlopen', side_effect=[TimeoutError(), io.BytesIO(json.dumps(payload).encode())]
+            ), self.assertRaises(ValueError):
+                kol.translate_chunk_to_zh('Market news', 'auto')
+
+    def test_primary_translation_keeps_all_segments_without_language_code(self):
+        payload = [[['市场', 'Market'], ['消息', 'news']], None, 'en']
+        with patch.object(kol.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(payload).encode())):
+            self.assertEqual(kol.translate_chunk_to_zh('Market news', 'auto'), '市场消息')
+
     def test_reordered_values_in_either_marker_format_are_not_accepted(self):
         source = "Bought 700 $BTC and sold 15 $ETH."
         with patch.object(kol, "translate_chunk_to_zh", side_effect=[
