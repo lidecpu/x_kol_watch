@@ -259,6 +259,8 @@ jobs:
 
       - name: Prepare and send numbered public report
         if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
+        env:
+          KOL_ONLY_RESEND: ${{ inputs.public_kol_only && 'true' || 'false' }}
         run: |
           python -B -u x_kol_daily.py --public-kol --public-retry --send \
             --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \
