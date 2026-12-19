@@ -6806,7 +6806,36 @@ def market_delivery_header(text: str, collected_at: str, sending_at: dt.datetime
     )
 
 
-def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> dict[str, int]:
+def pending_kol_path(key: str) -> Path:
+    return SENT_STATE.with_name("kol-pending-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+
+def kol_snapshot_id(key: str, pages: list[str]) -> str:
+    # Bind the exact pages to the original batch and destination without storing chat IDs.
+    payload = json.dumps([key, os.environ.get("TELEGRAM_CHAT_ID", ""), pages], ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def resume_kol_delivery(args: argparse.Namespace, record: dict[str, Any], confirmed: str) -> None:
+    key = args.send_once_key
+    done = record.get("completed_chunks")
+    total = record.get("total_chunks")
+    if (os.environ.get("KOL_ONLY_RESEND") != "true" or args.with_market
+            or not re.fullmatch(r"[0-9]{1,4}", confirmed) or type(done) is not int
+            or type(total) is not int or not 0 <= done < total
+            or done != record.get("completed_groups") or total != record.get("total_groups")
+            or int(confirmed) not in (done, done + 1)):
+        raise RuntimeError(f"incomplete delivery; last acknowledged page {done}/{total}; verify Telegram before resuming")
+    pages = load_json(pending_kol_path(key), [], strict=True)
+    if (not isinstance(pages, list) or len(pages) != total
+            or any(not isinstance(p, str) or len(split_message(p)) != 1 for p in pages)
+            or kol_snapshot_id(key, pages) != record.get("snapshot_id")
+            or telegram_reports_fingerprint(pages) != record.get("fingerprint")):
+        raise RuntimeError("original KOL pages unavailable or changed; refusing to resend")
+    telegram_send_reports_once(pages, args, confirmed_page=int(confirmed))
+
+
+def telegram_send_reports_once(reports: list[str], args: argparse.Namespace, *, confirmed_page: int | None = None) -> dict[str, int]:
     key = scheduled_send_key(args)
     market_only = bool(getattr(args, "market_only", False)) and len(reports) == 1
     collected_at = ""
@@ -6824,7 +6853,7 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
     if existing and "completed_groups" not in existing:
         print(f"scheduled send skipped: already sent key={key}")
         return {"groups": 0, "rows": 0, "skipped": 1}
-    if existing:
+    if existing and confirmed_page is None:
         stored_summary = str(existing.get("stablecoin_summary") or "")
         reports = apply_stablecoin_summary(reports, stored_summary)
     fingerprint = telegram_reports_fingerprint(reports)
@@ -6879,6 +6908,28 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
     )
     if derived_completed_groups != completed_groups:
         raise RuntimeError("inconsistent Telegram group and chunk progress")
+    public_pages = (getattr(args, "public_kol", False) and not getattr(args, "with_market", False)
+                    and key.startswith("public-kol:") and len(reports) == total_chunks)
+    if public_pages:
+        if existing is None:
+            if confirmed_page is not None:
+                raise RuntimeError("missing KOL delivery record")
+            save_json(pending_kol_path(key), reports)
+            record["snapshot_id"] = kol_snapshot_id(key, reports)
+        elif (confirmed_page not in (completed_chunks, completed_chunks + 1)
+              or record.get("snapshot_id") != kol_snapshot_id(key, reports)):
+            raise RuntimeError("incomplete KOL delivery; verify original pages and progress")
+        elif confirmed_page == completed_chunks + 1:
+            # The last request may have reached Telegram before the connection dropped.
+            record["rows"] += int(physical[completed_chunks]["rows"])
+            completed_chunks += 1
+            record["completed_groups"] = record["completed_chunks"] = completed_chunks
+            record["updated_at"] = cn_now().isoformat(timespec="seconds")
+            if completed_chunks == total_chunks:
+                record["completed"] = True
+                record["sent_at"] = record["updated_at"]
+    elif confirmed_page is not None:
+        raise RuntimeError("page confirmation requires a standalone KOL delivery")
     sent[key] = record
     state["version"] = 3
     save_json(SENT_STATE, state)
@@ -6900,7 +6951,12 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
             text = market_delivery_header(text, saved_time, cn_now(), legacy=legacy)
         if index > completed_chunks and getattr(args, "public_kol", False):
             time.sleep(3.2)
-        telegram_send_chunk(text)
+        try:
+            telegram_send_chunk(text)
+        except Exception:
+            if public_pages:
+                print(f"[kol-delivery] acknowledged={index}/{total_chunks} interrupted_at={index+1}", file=sys.stderr, flush=True)
+            raise
         record["completed_chunks"] = index + 1
         if item["group_last"]:
             rows = int(item["rows"])
@@ -6913,6 +6969,10 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace) -> 
         if record["completed"]:
             record["sent_at"] = record["updated_at"]
         save_json(SENT_STATE, state)
+        if public_pages:
+            print(f"[kol-delivery] acknowledged={index+1}/{total_chunks}", file=sys.stderr, flush=True)
+    if public_pages and record["completed"]:
+        pending_kol_path(key).unlink(missing_ok=True)
     return {
         "groups": sent_groups,
         "rows": sent_rows,
@@ -7328,11 +7388,15 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     deliver = args.send and not args.no_send
     if deliver:
         sent = load_json(SENT_STATE, {}, strict=True).get("sent", {})
+        confirmed = os.environ.get("KOL_CONFIRMED_PAGE", "").strip()
         if args.send_once_key in sent:
             if not sent[args.send_once_key].get("completed"):
-                raise RuntimeError("incomplete delivery; verify Telegram progress before retrying")
+                resume_kol_delivery(args, sent[args.send_once_key], confirmed)
+                return 0
             print("public KOL delivery already completed")
             return 0
+        if confirmed or pending_kol_path(args.send_once_key).exists():
+            raise RuntimeError("missing original delivery progress; refusing to start a new scan")
     run_id = args.resume_public or f"public-kol-{now:%Y%m%d-%H%M%S-%f}"
     state_path = STATE_DIR / f"{run_id}.json"
     previous = []

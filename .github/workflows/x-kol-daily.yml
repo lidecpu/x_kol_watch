@@ -19,6 +19,10 @@ on:
         required: false
         default: false
         type: boolean
+      confirmed_kol_page:
+        description: Only for interrupted public_kol_only delivery with the same key. Last page received (0 if none). Leave blank otherwise.
+        required: false
+        type: string
       market_preview:
         description: Build a fresh market preview without sending Telegram
         required: false
@@ -130,8 +134,13 @@ jobs:
       - name: Send report
         shell: bash
         env:
+          KOL_CONFIRMED_PAGE: ${{ inputs.confirmed_kol_page }}
           MAX_KOLS: ${{ inputs.max_kols || '0' }}
         run: |
+          if [[ -n "$KOL_CONFIRMED_PAGE" && ( "${{ inputs.public_kol_only }}" != "true" || ! "$KOL_CONFIRMED_PAGE" =~ ^[0-9]{1,4}$ ) ]]; then
+            echo "::error::Page confirmation requires public_kol_only and a valid last received page."
+            exit 1
+          fi
           if [ "${{ inputs.public_kol_delivery }}" = "true" ] || [ "${{ inputs.public_kol_only }}" = "true" ]; then
             if [ "${{ inputs.public_kol_delivery }}" = "${{ inputs.public_kol_only }}" ] || \
                [ "${{ inputs.market_preview }}" = "true" ] || [ "${{ inputs.scan_kol }}" = "true" ] || \
@@ -261,6 +270,7 @@ jobs:
         if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
         env:
           KOL_ONLY_RESEND: ${{ inputs.public_kol_only && 'true' || 'false' }}
+          KOL_CONFIRMED_PAGE: ${{ inputs.confirmed_kol_page }}
         run: |
           python -B -u x_kol_daily.py --public-kol --public-retry --send \
             --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \

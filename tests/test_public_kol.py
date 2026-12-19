@@ -34,6 +34,56 @@ def error(code):
 
 
 class PublicKolTests(unittest.TestCase):
+    def test_interrupted_report_resumes_exact_pages_without_rescanning(self):
+        pages = [f"KOL推文 24H | 第{i}/9页 | 本页 1\n\n作者\n12-19 10:00  正文{i}" for i in range(1, 10)]
+        argv = ["kol", "--public-kol", "--send", "--send-once-key", "resume"]
+        key = "public-kol:resume"
+        args = kol.argparse.Namespace(public_kol=True, send_once_key=key, with_market=False)
+        for done, received in ((0, 0), (6, 6), (6, 7), (8, 9)):
+            with self.subTest(received=received), tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, SENT_STATE=Path(root)/"sent.json", REPORT_DIR=Path(root), STATE_DIR=Path(root),
+            ), patch.object(kol.time, "sleep"), patch.object(kol.sys, "argv", argv), \
+                    patch.object(kol, "parse_kols", return_value=[KOLS[0] | {"user_id": "123"}]), \
+                    patch.object(kol, "scan_public_kols", side_effect=AssertionError), \
+                    patch.dict(kol.os.environ, KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE=""), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with patch.object(kol, "telegram_send_chunk", side_effect=[None]*done + [ConnectionResetError()]):
+                    with self.assertRaises(ConnectionResetError):
+                        kol.telegram_send_reports_once(pages, args)
+                with patch.object(kol, "telegram_send_chunk") as send:
+                    for bad in ("", str(done - 1), str(done + 2), "-1", "abc"):
+                        kol.os.environ["KOL_CONFIRMED_PAGE"] = bad
+                        with self.assertRaises(RuntimeError):
+                            kol.main()
+                    send.assert_not_called()
+                    kol.os.environ["KOL_CONFIRMED_PAGE"] = str(received)
+                    with patch.dict(kol.os.environ, TELEGRAM_CHAT_ID="different-destination"), self.assertRaises(RuntimeError):
+                        kol.main()
+                    path = kol.pending_kol_path(key)
+                    kol.save_json(path, pages[:-1] + ["modified page"])
+                    with self.assertRaises(RuntimeError):
+                        kol.main()
+                    path.unlink()
+                    with self.assertRaises(RuntimeError):
+                        kol.main()
+                    send.assert_not_called()
+                    kol.save_json(path, pages)
+                    self.assertEqual(kol.main(), 0)
+                    self.assertEqual(kol.main(), 0)
+                    self.assertEqual([c.args[0] for c in send.call_args_list], pages[received:])
+                    record = kol.load_json(kol.SENT_STATE, {})["sent"][key]
+                    self.assertTrue(record["completed"])
+                    self.assertEqual((record["rows"], record["completed_chunks"]), (9, 9))
+                    self.assertFalse(list(Path(root).glob("kol-pending-*.json")))
+
+    def test_confirmed_page_without_snapshot_cannot_start_fresh_delivery(self):
+        argv = ["kol", "--public-kol", "--send", "--send-once-key", "missing"]
+        with tempfile.TemporaryDirectory() as root, patch.object(kol, "SENT_STATE", Path(root)/"sent.json"), \
+                patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=[KOLS[0] | {"user_id": "123"}]), \
+                patch.dict(kol.os.environ, KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE="6"), \
+                patch.object(kol, "scan_public_kols", side_effect=AssertionError), self.assertRaises(RuntimeError):
+            kol.main()
+
     def test_known_account_uses_verified_id_for_all_pages_and_retry(self):
         user = {"screen_name": "alice", "id": "123", "protected": False}
         first = page(post(10) | {"author": user}, cursor="part2")
