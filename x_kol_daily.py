@@ -5392,7 +5392,7 @@ def translate_rows(
                         row["translation_error"] = f"{type(exc).__name__}: {exc}"
                     first_row = item_rows[0]
                     print(
-                        f"[translation-error] id={first_row.get('id') or '?'} "
+                        f"[translation-error] id={first_row.get('id') or tweet_id(first_row)} "
                         f"handle={first_row.get('handle') or '?'} "
                         f"rows={len(item_rows)} type={type(exc).__name__} "
                         f"detail={str(exc)[:120]}",
@@ -5597,6 +5597,21 @@ def translation_request(text: str) -> tuple[str, str, str]:
     return key, translation_source, source_language
 
 
+def retry_translation_sentences(chunk: str, source_language: str) -> str:
+    # Bound the extra requests and check each sentence before joining the translations.
+    sentences = re.split(r"\s*\n\s*|(?<=[.!?。！？；;])\s+", chunk.strip())
+    if not 2 <= len(sentences) <= 6:
+        raise ValueError("translation changed protected values")
+    parts = []
+    for sentence in sentences:
+        result = translate_chunk_to_zh(sentence, source_language)
+        if (not result.strip() or ALTERNATE_MARKER.search(result)
+                or TRANSLATION_MARKER.findall(result) != TRANSLATION_MARKER.findall(sentence)):
+            raise ValueError("translation changed protected values")
+        parts.append(result)
+    return "\n".join(parts)
+
+
 def translate_source_to_zh(translation_source: str, source_language: str) -> str:
     literals = []
 
@@ -5609,9 +5624,9 @@ def translate_source_to_zh(translation_source: str, source_language: str) -> str
     masked = FINANCIAL_TOKEN.sub(protect, translation_source)
     parts = []
     for chunk in split_translation_source(masked):
-        expected = sorted(TRANSLATION_MARKER.findall(chunk))
+        expected = TRANSLATION_MARKER.findall(chunk)
         translated = translate_chunk_to_zh(chunk, source_language)
-        if sorted(TRANSLATION_MARKER.findall(translated)) != expected:
+        if TRANSLATION_MARKER.findall(translated) != expected:
             # A translator can repeat a placeholder as a pronoun. Retry only the
             # affected chunk, never guessing which occurrence should be removed.
             alternate = TRANSLATION_MARKER.sub(lambda m: f"[[KOL{m[1]}]]", chunk)
@@ -5620,8 +5635,8 @@ def translate_source_to_zh(translation_source: str, source_language: str) -> str
                 raise ValueError("unexpected translation marker")
             translated = ALTERNATE_MARKER.sub(lambda m: f"ZXQ{m[1]}QXZ", translated)
         if (not translated.strip() or ALTERNATE_MARKER.search(translated)
-                or sorted(TRANSLATION_MARKER.findall(translated)) != expected):
-            raise ValueError("translation changed protected values")
+                or TRANSLATION_MARKER.findall(translated) != expected):
+            translated = retry_translation_sentences(chunk, source_language)
         parts.append(TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated))
     return "\n\n".join(parts)
 
@@ -7358,14 +7373,22 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     )
     blocked = incomplete and not partial_delivery
     if tweets and not args.no_translate and not (deliver and blocked):
-        # A daily delivery needs every selected post translated before its first page can be sent.
         budget = PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS if deliver else TRANSLATION_TOTAL_BUDGET_SECONDS
         stats = translate_rows(tweets, args.translate_limit, set(), persist=False, budget_seconds=budget)
         checkpoint(results)
+    omitted = 0
+    if deliver and stats.get("failed") and not stats["deferred"]:
+        # Only omit known failures, never unfinished work or a widespread outage.
+        failed = stats["failed"]
+        if failed <= 3 and failed * 10 <= len(rows):
+            verified = [r for r in rows if not r["tweet"].get("translation_error")]
+            if len(rows) - len(verified) == failed:
+                rows = verified
+                omitted = failed
     checked = len(results) - len(pending)
     active = sum(bool(r["tweets"]) for r in results)
     header = [
-        f"KOL 公开时间线 {args.hours}H | {'部分结果' if errors or pending else '预览'} | {now:%m-%d %H:%M}",
+        f"KOL 公开时间线 {args.hours}H | {'部分结果' if errors or pending or omitted else '预览'} | {now:%m-%d %H:%M}",
         f"已查 {checked}/{len(results)} | 有近期原创 {active} 人 | 收录 {collected} 条",
     ]
     if stats:
@@ -7402,13 +7425,18 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     if blocked:
         return 2
     if deliver:
-        if stats.get("failed") or stats.get("deferred") or any(translation_needed(t) for t in tweets):
+        if (stats.get("failed", 0) != omitted or stats.get("deferred")
+                or any(translation_needed(r["tweet"]) for r in rows)):
             print("public KOL delivery stopped: translation incomplete", file=sys.stderr)
             return 2
         if not content:
             print("public KOL delivery stopped: no selected posts", file=sys.stderr)
             return 2
         status = f"{now:%m-%d %H:%M} | 已查 {checked} 人 | 展示 {displayed_authors} 人 | 共 {displayed} 条"
+        if omitted:
+            notice = f"翻译未通过，已跳过 {omitted} 条"
+            status += "\n" + notice
+            print(f"::warning title=KOL部分结果::{notice}", file=sys.stderr)
         if errors:
             status += "\n部分结果，未完整取得：" + "、".join(errors)
             print(f"::warning title=KOL部分结果::{'、'.join(errors)}", file=sys.stderr)

@@ -5,6 +5,28 @@ import x_kol_daily as kol
 
 
 class TranslationDetectionTests(unittest.TestCase):
+    def test_reordered_values_in_either_marker_format_are_not_accepted(self):
+        source = "Bought 700 $BTC and sold 15 $ETH."
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[
+            "买入 ZXQ1QXZ，卖出 ZXQ0QXZ。", "买入 [[KOL1]]，卖出 [[KOL0]]。",
+        ]), self.assertRaisesRegex(ValueError, "protected values"):
+            kol.translate_source_to_zh(source, "auto")
+
+    def test_retry_revalidates_each_sentence_after_both_marker_formats_fail(self):
+        source = "A wallet bought 700 $BTC. It also sold 15 $ETH."
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[
+            "买入 ZXQ0QXZ，卖出 ZXQ0QXZ。", "买入 [[KOL0]]，卖出。",
+            "钱包买入 ZXQ0QXZ。", "还卖出 ZXQ1QXZ。",
+        ]):
+            self.assertEqual(kol.translate_source_to_zh(source, "auto"),
+                             "钱包买入 700枚 BTC。\n还卖出 15枚 ETH。")
+
+    def test_sentence_retry_rejects_swapped_markers(self):
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[
+            "金额丢失", "金额丢失", "买入 ZXQ1QXZ。", "卖出 ZXQ0QXZ。",
+        ]), self.assertRaisesRegex(ValueError, "protected values"):
+            kol.translate_source_to_zh("Bought 700 $BTC.\nSold 15 $ETH.", "auto")
+
     def test_retry_only_the_chunk_with_changed_protected_values(self):
         first = "A wallet unstaked 246,837.9 $SOL ($13.62M)."
         with patch.object(kol, "translate_chunk_to_zh", side_effect=[

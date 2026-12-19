@@ -733,6 +733,46 @@ class PublicKolTests(unittest.TestCase):
                 if failed == 1:
                     self.assertIn("未完整取得：@user9", send.call_args_list[0].args[0])
 
+    def test_daily_translation_failures_are_isolated_before_pagination(self):
+        roster = [dict(name=f"Name{i}", handle=f"@user{i}", user_id=str(i + 1)) for i in range(65)]
+        argv = ["kol", "--public-kol", "--send", "--send-once-key", "isolated", "--telegram-per-kol", "8"]
+        for failures in (1, 20):
+            results = [dict(r, status="ok", tweets=[]) for r in roster]
+            for i in range(166):
+                user = results[0 if not i else 1 + (i - 1) % 47]
+                text = f"Bitcoin ETF market update number {i}" if i < 134 else f"比特币市场行情更新第{i}条"
+                user["tweets"].append(kol.public_post(post(i + 1, user["handle"][1:], text=text), user["handle"], NOW))
+
+            def translate(source, language):
+                if int(source.split()[-1]) < failures:
+                    raise ValueError("translation changed protected values")
+                return "比特币行情更新 " + source.split()[-1]
+
+            log = io.StringIO()
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+            ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                    patch.object(kol, "scan_public_kols", return_value=results), patch.object(kol.time, "sleep"), \
+                    patch.object(kol, "translate_source_to_zh", side_effect=translate), \
+                    patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(log), redirect_stdout(io.StringIO()):
+                code = kol.main()
+                if failures == 20:
+                    self.assertEqual(code, 2)
+                    send.assert_not_called()
+                    continue
+                self.assertEqual(code, 0, log.getvalue())
+                self.assertIn(f"id={post(1)['id']} handle=@user0", log.getvalue())
+                self.assertEqual(kol.main(), 0)
+                messages = [c.args[0] for c in send.call_args_list]
+                self.assertIn("展示 47 人 | 共 165 条", messages[0])
+                self.assertIn("翻译未通过，已跳过 1 条", messages[0])
+                self.assertNotIn("Bitcoin ETF", "".join(messages))
+                self.assertNotIn("@user0", "".join(messages))
+                self.assertEqual(sum(kol.telegram_report_row_count(m) for m in messages), 165)
+                record = kol.load_json(kol.SENT_STATE, {})["sent"]["public-kol:isolated"]
+                self.assertTrue(record["completed"])
+                self.assertEqual(record["rows"], 165)
+
     def test_partial_or_untranslated_public_report_never_sends(self):
         roster = [KOLS[0] | {"user_id": "123"}]
         data = page(post(10) | {"author": {"id": "123", "screen_name": "Alice"}})
