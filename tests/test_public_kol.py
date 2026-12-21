@@ -786,7 +786,16 @@ class PublicKolTests(unittest.TestCase):
     def test_daily_translation_failures_are_isolated_before_pagination(self):
         roster = [dict(name=f"Name{i}", handle=f"@user{i}", user_id=str(i + 1)) for i in range(65)]
         argv = ["kol", "--public-kol", "--send", "--send-once-key", "isolated", "--telegram-per-kol", "8"]
-        for failures, resend, expected in ((1, False, 165), (8, False, 0), (8, True, 153), (17, True, 0)):
+        scenarios = (
+            (1, False, False, 165),
+            (8, False, False, 158),
+            (11, False, False, 155),
+            (8, True, False, 153),
+            (17, False, False, 0),
+            (17, True, False, 0),
+            (8, False, True, 0),
+        )
+        for failures, resend, combined, expected in scenarios:
             results = [dict(r, status="ok", tweets=[]) for r in roster]
             for i in range(161 if resend else 166):
                 user = results[0 if not i else 1 + (i - 1) % 47]
@@ -799,9 +808,10 @@ class PublicKolTests(unittest.TestCase):
                 return "比特币行情更新 " + source.split()[-1]
 
             log = io.StringIO()
-            with self.subTest(failures=failures, resend=resend), patch.dict(kol.os.environ, KOL_ONLY_RESEND=str(resend).lower()), tempfile.TemporaryDirectory() as root, patch.multiple(
+            command = argv + (["--with-market"] if combined else [])
+            with self.subTest(failures=failures, resend=resend, combined=combined), patch.dict(kol.os.environ, KOL_ONLY_RESEND=str(resend).lower()), tempfile.TemporaryDirectory() as root, patch.multiple(
                 kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
-            ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+            ), patch.object(kol.sys, "argv", command), patch.object(kol, "parse_kols", return_value=roster), \
                     patch.object(kol, "scan_public_kols", return_value=results), patch.object(kol.time, "sleep"), \
                     patch.object(kol, "translate_source_to_zh", side_effect=translate), \
                     patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(log), redirect_stdout(io.StringIO()):

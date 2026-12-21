@@ -7447,8 +7447,7 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     if deliver and stats.get("failed") and not stats["deferred"]:
         # Only omit known failures, never unfinished work or a widespread outage.
         failed = stats["failed"]
-        resend = os.environ.get("KOL_ONLY_RESEND") == "true" and not args.with_market
-        if (resend or failed <= 3) and failed * 10 <= len(rows):
+        if failed * 10 <= len(rows) and (not args.with_market or failed <= 3):
             verified = [r for r in rows if not r["tweet"].get("translation_error")]
             if len(rows) - len(verified) == failed:
                 rows = verified
