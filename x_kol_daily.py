@@ -5561,7 +5561,8 @@ AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 FINANCIAL_TOKEN = re.compile(
     rf"(?<![\w$])(?P<quantity>[+-]?{AMOUNT})(?P<scale>[KMB]?)[ \t]+\$"
     r"(?P<coin>BTC|ETH|SOL|USDT|USDC|HYPE|UNI|ENA|ZEC|EURC|BNB|XRP|DOGE)\b"
-    rf"|[+-]?\$[+-]?{AMOUNT}(?:[KMBT]\b|[ \t]+(?:million|billion|trillion)\b)?"
+    r"|(?:(?im:^(?P<side>longs|shorts)):[ \t]*)?"
+    rf"[+-]?\$[+-]?{AMOUNT}(?:[KMBT]\b|[ \t]+(?:million|billion|trillion)\b)?"
     rf"|(?<![\w.])[+-]?{AMOUNT}(?:%|[KMBT]\b|[ \t]+USD\b)"
     r"|\$[A-Z][A-Z0-9]{1,14}\b|\b(?:Skydive|Hyperliquid|Lookonchain|Coinbase|BitMine|OpenAI)\b"
     r"|(?<![\w@])@[A-Za-z0-9_]{1,32}\b"
@@ -5572,6 +5573,9 @@ ALTERNATE_MARKER = re.compile(r"\[\[KOL(\d+)\]\]", re.IGNORECASE)
 
 def financial_literal(match: re.Match[str]) -> str:
     raw = match[0]
+    if match["side"]:
+        side = "多头" if match["side"].lower() == "longs" else "空头"
+        return f"{side}： {raw.partition(':')[2].strip()}"
     if match["quantity"] is None:
         return raw.removeprefix("$") if re.match(r"\$[A-Z]", raw) else raw
     quantity, scale, coin = match["quantity"], match["scale"], match["coin"]
@@ -5615,6 +5619,42 @@ def retry_translation_sentences(chunk: str, source_language: str) -> str:
     return "\n".join(parts)
 
 
+def confirmed_phrase_order(chunk: str, first: str, second: str) -> bool:
+    """Allow a modifier to move before its noun only when both marker formats agree."""
+    order = TRANSLATION_MARKER.findall(second)
+    first_order = TRANSLATION_MARKER.findall(first)
+    seen = set(first_order)
+    markers = list(TRANSLATION_MARKER.finditer(chunk))
+    # Only the second translation is used. The first must corroborate every
+    # moved value, even if it omitted an unrelated value elsewhere.
+    if (len(order) != len(markers) or first_order != [key for key in order if key in seen]
+            or ALTERNATE_MARKER.search(first) or ALTERNATE_MARKER.search(second)):
+        return False
+    i = 0
+    while i < len(markers):
+        if order[i] == markers[i][1]:
+            i += 1
+            continue
+        # Keep a parenthesized valuation attached to its quantity, e.g. 25 ZEC ($100).
+        end = i + 1
+        if end < len(markers) and chunk[markers[i].end():markers[end].start()].strip() == "(":
+            end += 1
+        if end >= len(markers):
+            return False
+        moved = [m[1] for m in markers[i:end + 1]]
+        if not seen.issuperset(moved) or order[i:end + 1] != moved[-1:] + moved[:-1]:
+            return False
+        link = chunk[markers[end - 1].end():markers[end].start()].strip(" \t")
+        if not re.fullmatch(
+            r"(?:\)[ \t]*)?(?:,[ \t]+an?|of|on|at(?: (?:an? )?(?:average )?price of)?"
+            r"|across \d+ positions? on|on (?:my|his|her|their) (?:swing|trade|position) from)",
+            link, re.IGNORECASE,
+        ):
+            return False
+        i = end + 1
+    return True
+
+
 def translate_source_to_zh(translation_source: str, source_language: str) -> str:
     literals = []
 
@@ -5625,11 +5665,16 @@ def translate_source_to_zh(translation_source: str, source_language: str) -> str
     if TRANSLATION_MARKER.search(translation_source) or ALTERNATE_MARKER.search(translation_source):
         raise ValueError("reserved translation marker in source")
     masked = FINANCIAL_TOKEN.sub(protect, translation_source)
+    if any(value.startswith(("多头：", "空头：")) for value in literals):
+        # Keep "open positions" distinct from job vacancies in a trading summary.
+        masked = re.sub(r"\bopen positions\b", "open trading positions", masked, flags=re.IGNORECASE)
     parts = []
     for chunk in split_translation_source(masked):
         expected = TRANSLATION_MARKER.findall(chunk)
         translated = translate_chunk_to_zh(chunk, source_language)
-        if TRANSLATION_MARKER.findall(translated) != expected:
+        valid_order = TRANSLATION_MARKER.findall(translated) == expected
+        if not valid_order:
+            first = translated
             # A translator can repeat a placeholder as a pronoun. Retry only the
             # affected chunk, never guessing which occurrence should be removed.
             alternate = TRANSLATION_MARKER.sub(lambda m: f"[[KOL{m[1]}]]", chunk)
@@ -5637,8 +5682,9 @@ def translate_source_to_zh(translation_source: str, source_language: str) -> str
             if TRANSLATION_MARKER.search(translated):
                 raise ValueError("unexpected translation marker")
             translated = ALTERNATE_MARKER.sub(lambda m: f"ZXQ{m[1]}QXZ", translated)
-        if (not translated.strip() or ALTERNATE_MARKER.search(translated)
-                or TRANSLATION_MARKER.findall(translated) != expected):
+            valid_order = (TRANSLATION_MARKER.findall(translated) == expected
+                           or confirmed_phrase_order(chunk, first, translated))
+        if not translated.strip() or ALTERNATE_MARKER.search(translated) or not valid_order:
             translated = retry_translation_sentences(chunk, source_language)
         parts.append(TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated))
     return "\n\n".join(parts)
@@ -7084,10 +7130,17 @@ def scan_public_kols(
             r["handle"] for r in eligible
             if r.get("error_stage") == "profile" and r.get("error") == "http_404"
         }
-        if profile_misses and not stopped:
-            print(f"[public-retry] profile_404={len(profile_misses)}", file=sys.stderr, flush=True)
-            time.sleep(30)
-            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True, only=profile_misses)
+        transient = {
+            r["handle"] for r in eligible
+            if r.get("error") in PUBLIC_TRANSIENT_ERRORS and r.get("error_stage") == "timeline_by_id"
+            and r.get("user_id") and r.get("pages_read", 0) < 12
+        }
+        if not stopped and (profile_misses or transient):
+            delay = 60 if transient else 30
+            print(f"[public-retry] profile_404={len(profile_misses)} transient={len(transient)} wait={delay}s",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
+            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True, only=profile_misses | transient)
         recovered = sum(r["status"] == "ok" for r in eligible)
         print(f"[public-retry] recovered={recovered}/{len(eligible)}", file=sys.stderr, flush=True)
     return results
@@ -7279,7 +7332,7 @@ def public_scan_pass(
             result["halted"] = True
         if checkpoint:
             checkpoint(results)
-        label = "public-profile-recheck" if only is not None else "public-recheck" if retrying else "public-kol"
+        label = "public-final-recheck" if only is not None else "public-recheck" if retrying else "public-kol"
         print(f"[{label} {index}/{len(results)}] {handle} "
               f"{result.get('error', 'ok')} posts={len(result['tweets'])} stage={stage} page={page_number + 1}",
               file=sys.stderr, flush=True)

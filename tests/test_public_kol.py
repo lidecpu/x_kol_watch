@@ -258,6 +258,31 @@ class PublicKolTests(unittest.TestCase):
         self.assertTrue(all(r["status"] == "ok" and len(r["tweets"]) == 1 for r in rows))
         self.assertFalse(any(r.get("halted") for r in rows))
 
+    def test_transient_final_check_resumes_only_unfinished_timelines(self):
+        roster = [item | {"user_id": str(i)} for i, item in enumerate(KOLS[:3], 1)]
+
+        def entry(i, age=10):
+            return post(age) | {"author": {"screen_name": roster[i - 1]["name"], "id": str(i)}}
+
+        with patch.object(kol, "fetch_public_page", side_effect=[
+            page(entry(1), cursor="more"), error(500), page(entry(2)), error(500),
+            error(500), error(500), page(entry(1, 20)), page(entry(3)),
+        ]) as fetch, patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual([r["status"] for r in rows], ["ok"] * 3)
+        self.assertEqual([len(r["tweets"]) for r in rows], [2, 1, 1])
+        self.assertEqual([c.args for c in fetch.call_args_list[-2:]], [("@id:1", "more"), ("@id:3", "")])
+        self.assertIn(60, [c.args[0] for c in sleep.call_args_list])
+
+    def test_transient_final_check_stops_after_one_attempt_and_respects_denial(self):
+        roster = [KOLS[0] | {"user_id": "1"}]
+        for codes in ((500, 500, 500), (500, 429)):
+            with self.subTest(codes=codes), patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), \
+                    patch.object(kol, "fetch_public_page", side_effect=[error(c) for c in codes]) as fetch:
+                row = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)[0]
+            self.assertEqual(fetch.call_count, len(codes))
+            self.assertEqual(row["error"], f"http_{codes[-1]}")
+
     def test_persistent_outage_is_bounded_and_leaves_unsent_accounts(self):
         roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 10)]
         with patch.object(kol, "fetch_public_page", side_effect=TimeoutError) as fetch, \

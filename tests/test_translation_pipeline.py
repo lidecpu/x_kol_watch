@@ -7,6 +7,14 @@ import x_kol_daily as kol
 
 
 class TranslationDetectionTests(unittest.TestCase):
+    def test_position_headings_are_financial_only_before_amounts(self):
+        text = "OPEN POSITIONS\nShorts: a video\nLongs: $48.19M\nShorts: $48.81M"
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=lambda s, _: s):
+            self.assertEqual(kol.translate_source_to_zh(text, "auto"),
+                             "open trading positions\nShorts: a video\n多头： $48.19M\n空头： $48.81M")
+            self.assertEqual(kol.translate_source_to_zh("Open positions at Coinbase", "auto"),
+                             "Open positions at Coinbase")
+
     def test_fallback_keeps_only_translation_text_in_telegram(self):
         for payload in ([['语言 en\n市场更新', 'en']], ['语言 en\n市场更新'], [['语言 en\n市场更新', 'fr']]):
             with self.subTest(payload=payload), patch.object(kol, 'TRANSLATION_RETRIES', 0), patch.object(
@@ -27,6 +35,39 @@ class TranslationDetectionTests(unittest.TestCase):
         payload = [[['市场', 'Market'], ['消息', 'news']], None, 'en']
         with patch.object(kol.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(payload).encode())):
             self.assertEqual(kol.translate_chunk_to_zh('Market news', 'auto'), '市场消息')
+
+    def test_confirmed_price_phrase_preserves_each_value_by_id(self):
+        source = "Bought 25,002 $ZEC ($31.26M) at an average price of $1,250."
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[
+            "以 ZXQ2QXZ 均价买入 ZXQ0QXZ（ZXQ1QXZ）。",
+            "按 [[KOL2]] 的均价买入 [[KOL0]]（[[KOL1]]）。",
+        ]):
+            result = kol.translate_source_to_zh(source, "auto")
+        self.assertIn("$1,250", result)
+        self.assertIn("买入 25,002枚 ZEC（$31.26M）", result)
+
+    def test_unconfirmed_or_cross_clause_reorder_is_not_accepted(self):
+        for source, first in [
+            ("Bought 25 $ZEC at $50.", "买入 ZXQ0QXZ。"),
+            ("Bought 25 $ZEC, sold at $50.", "买入 ZXQ1QXZ，卖出 ZXQ0QXZ。"),
+            ("Bought 25 $ZEC at $50.", "买入 ZXQ1QXZ 和 ZXQ1QXZ。"),
+        ]:
+            with self.subTest(source=source), patch.object(kol, "translate_chunk_to_zh", side_effect=[
+                first, "以 [[KOL1]] 买入 [[KOL0]]。",
+            ]), self.assertRaisesRegex(ValueError, "protected values"):
+                kol.translate_source_to_zh(source, "auto")
+
+    def test_second_translation_must_restore_an_unrelated_missing_percentage(self):
+        source = "Liquidation at 31K on my swing from 62K. Almost 99% use leverage."
+        first = "从 ZXQ1QXZ 开仓，ZXQ0QXZ 清算。很多人使用杠杆。"
+        second = "从 [[KOL1]] 开仓，[[KOL0]] 清算。接近 [[KOL2]] 的人使用杠杆。"
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[first, second]):
+            result = kol.translate_source_to_zh(source, "auto")
+        self.assertEqual(result, "从 62K 开仓，31K 清算。接近 99% 的人使用杠杆。")
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[
+            first, second.replace("[[KOL2]]", ""), "未取得价格",
+        ]), self.assertRaisesRegex(ValueError, "protected values"):
+            kol.translate_source_to_zh(source, "auto")
 
     def test_reordered_values_in_either_marker_format_are_not_accepted(self):
         source = "Bought 700 $BTC and sold 15 $ETH."
