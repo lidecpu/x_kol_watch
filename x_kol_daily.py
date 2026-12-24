@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -7117,14 +7117,16 @@ def scan_public_kols(
             raise ValueError("public account ID changed; start a fresh scan")
         if kol.get("user_id"):
             result["user_id"] = kol["user_id"]
-    stopped = public_scan_pass(results, now, hours, limit, checkpoint, allow_cooldown=retry)
+    # One shared wait budget for the entire run, including both rechecks.
+    cooldowns = iter((90, 180, 360)) if retry else None
+    stopped = public_scan_pass(results, now, hours, limit, checkpoint, cooldowns=cooldowns)
     if stopped or not retry:
         return results
     eligible = [r for r in results if r.get("error") in PUBLIC_RETRY_ERRORS]
     if eligible:
         print(f"[public-retry] pending={len(eligible)}", file=sys.stderr, flush=True)
         time.sleep(30)
-        stopped = public_scan_pass(results, now, hours, limit, checkpoint, retrying=True)
+        stopped = public_scan_pass(results, now, hours, limit, checkpoint, retrying=True, cooldowns=cooldowns)
         # A profile 404 prevented even attempting the second timeline request.
         profile_misses = {
             r["handle"] for r in eligible
@@ -7140,7 +7142,8 @@ def scan_public_kols(
             print(f"[public-retry] profile_404={len(profile_misses)} transient={len(transient)} wait={delay}s",
                   file=sys.stderr, flush=True)
             time.sleep(delay)
-            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True, only=profile_misses | transient)
+            public_scan_pass(results, now, hours, limit, checkpoint, retrying=True,
+                             only=profile_misses | transient, cooldowns=cooldowns)
         recovered = sum(r["status"] == "ok" for r in eligible)
         print(f"[public-retry] recovered={recovered}/{len(eligible)}", file=sys.stderr, flush=True)
     return results
@@ -7158,7 +7161,7 @@ PUBLIC_RETRY_ERRORS = PUBLIC_TRANSIENT_ERRORS | {
 def public_scan_pass(
     results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
     checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool = False,
-    only: set[str] | None = None, allow_cooldown: bool = False,
+    only: set[str] | None = None, cooldowns: Iterator[int] | None = None,
 ) -> bool:
     """Return True if access restrictions or a service outage halted the pass."""
     cutoff = (now.timestamp() - hours * 3600) * 1000
@@ -7325,9 +7328,7 @@ def public_scan_pass(
             result["status"] = "ok"
         result.pop("halted", None)
         transient_streak = transient_streak + 1 if error in PUBLIC_TRANSIENT_ERRORS else 0
-        # One pause during the first pass only. Keep completed accounts and defer
-        # the failed ones to the existing recheck, without resetting the window.
-        pause = allow_cooldown and not stop and transient_streak >= 3
+        pause = next(cooldowns, 0) if cooldowns is not None and transient_streak >= 3 else 0
         if stop or (failures >= 3 and not pause):
             result["halted"] = True
         if checkpoint:
@@ -7338,10 +7339,9 @@ def public_scan_pass(
               file=sys.stderr, flush=True)
         if result.get("halted"):
             return True
-        if pause:
-            print(f"[public-cooldown] after={index} reason={error} wait=90s", file=sys.stderr, flush=True)
-            time.sleep(90)
-            allow_cooldown = False
+        if pause and (only is None or any(r["handle"] in only for r in results[index:])):
+            print(f"[public-cooldown] after={index} reason={error} wait={pause}s", file=sys.stderr, flush=True)
+            time.sleep(pause)
             failures = transient_streak = 0
     return False
 
@@ -7452,9 +7452,23 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
             raise RuntimeError("missing original delivery progress; refusing to start a new scan")
     run_id = args.resume_public or f"public-kol-{now:%Y%m%d-%H%M%S-%f}"
     state_path = STATE_DIR / f"{run_id}.json"
+    # The runner restores the delivery directory, but not the local preview directory.
+    recovery = SENT_STATE.with_name("kol-scan.json") if deliver and args.public_retry and not args.with_market else None
+    state = load_json(state_path, {}, strict=True) if args.resume_public else None
+    if recovery and recovery.exists():
+        saved = load_json(recovery, {})
+        if (isinstance(saved, dict) and saved.get("batch") == args.send_once_key
+                and saved.get("hours") == args.hours and saved.get("limit") == args.limit
+                and isinstance(saved.get("results"), list) and len(saved["results"]) == len(kols)
+                and all(isinstance(r, dict) and r.get("handle") == k["handle"] and r.get("user_id") == k.get("user_id")
+                        for r, k in zip(saved["results"], kols))):
+            start = parse_cache_timestamp(saved.get("as_of"))
+            if start and dt.timedelta(0) <= now - start <= dt.timedelta(hours=6):
+                state = saved
+        if state is None:
+            recovery.unlink(missing_ok=True)
     previous = []
-    if args.resume_public:
-        state = load_json(state_path, {}, strict=True)
+    if args.resume_public or state is not None:
         if not isinstance(state, dict) or state.get("version") != 1:
             raise ValueError("missing or invalid public checkpoint")
         start = parse_cache_timestamp(state.get("as_of"))
@@ -7466,11 +7480,15 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
                 or state.get("hours") != args.hours or state.get("limit") != args.limit):
             raise ValueError("checkpoint mismatch: use the same roster, --hours and --limit")
         now = start
+        if recovery:
+            print(f"[public-resume] completed={sum(r['status'] == 'ok' for r in previous)}/{len(kols)}",
+                  file=sys.stderr, flush=True)
 
-    def checkpoint(results: list[dict[str, Any]]) -> None:
-        save_json(state_path, {
+    def checkpoint(results: list[dict[str, Any]], path: Path = state_path) -> None:
+        save_json(path, {
             "version": 1, "as_of": now.isoformat(), "hours": args.hours,
             "limit": args.limit, "results": results,
+            **({"batch": args.send_once_key} if path == recovery else {}),
         })
 
     print(f"[public-kol] run={run_id} as_of={now.isoformat()}", file=sys.stderr, flush=True)
@@ -7492,6 +7510,11 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         and all(reason in PUBLIC_RETRY_ERRORS for reason in errors.values())
     )
     blocked = incomplete and not partial_delivery
+    if recovery:
+        if blocked and errors and all(reason in PUBLIC_RETRY_ERRORS for reason in errors.values()):
+            checkpoint(results, recovery)
+        else:
+            recovery.unlink(missing_ok=True)
     if tweets and not args.no_translate and not (deliver and blocked):
         budget = PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS if deliver else TRANSLATION_TOTAL_BUDGET_SECONDS
         stats = translate_rows(tweets, args.translate_limit, set(), persist=False, budget_seconds=budget)
@@ -7615,7 +7638,7 @@ def main() -> int:
     ap.add_argument("--market-only", action="store_true", help="build only the market overview; never scan KOLs")
     ap.add_argument("--public-kol", action="store_true", help="public timelines; delivery requires --send and --send-once-key")
     ap.add_argument("--with-market", action="store_true", help="send a single numbered market and public KOL batch")
-    ap.add_argument("--public-retry", action="store_true", help="one delayed pass for incomplete public timelines")
+    ap.add_argument("--public-retry", action="store_true", help="bounded backoff and targeted public timeline rechecks")
     ap.add_argument("--resume-public", help="public preview run ID; retry only incomplete or unvisited accounts")
     ap.add_argument("--send-once-key", default="", help="explicit idempotency key for Telegram sending")
     ap.add_argument("--no-translate", action="store_true")

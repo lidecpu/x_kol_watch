@@ -238,7 +238,14 @@ class PublicKolTests(unittest.TestCase):
                 self.assertEqual(rows[-1]["status"], "unvisited")
 
     def test_daily_500_sequence_resumes_unvisited_then_rechecks_failures(self):
-        failed = {30, 38, 41, 42, 44, 49, 50, 52, 53, 54}
+        for failed, waits in [
+            ({30, 38, 41, 42, 44, 49, 50, 52, 53, 54}, [90]),
+            ({1, 4, 7, 8, 9, 10, 11, 12}, [90, 180]),
+        ]:
+            with self.subTest(failed=failed):
+                self.check_daily_recovery(failed, waits)
+
+    def check_daily_recovery(self, failed, waits):
         roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 66)]
         calls = []
 
@@ -254,7 +261,7 @@ class PublicKolTests(unittest.TestCase):
                 patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
             rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
         self.assertEqual(calls, list(range(1, 66)) + sorted(failed))
-        self.assertTrue(any(c.args[0] >= 60 for c in sleep.call_args_list))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90], waits)
         self.assertTrue(all(r["status"] == "ok" and len(r["tweets"]) == 1 for r in rows))
         self.assertFalse(any(r.get("halted") for r in rows))
 
@@ -283,14 +290,41 @@ class PublicKolTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, len(codes))
             self.assertEqual(row["error"], f"http_{codes[-1]}")
 
-    def test_persistent_outage_is_bounded_and_leaves_unsent_accounts(self):
-        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 10)]
-        with patch.object(kol, "fetch_public_page", side_effect=TimeoutError) as fetch, \
-                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+    def test_cooldowns_are_shared_with_rechecks_and_restrictions_stop_immediately(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 8)]
+        replies = [error(500) for _ in range(6)]
+        replies.append(page(post() | {"author": {"screen_name": "user7", "id": "7"}}))
+        replies.extend(error(code) for code in (502, 503, 504, 429))
+        with patch.object(kol, "fetch_public_page", side_effect=replies) as fetch, \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
             rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
-        self.assertEqual(fetch.call_count, 6)
-        self.assertTrue(rows[5]["halted"])
-        self.assertEqual(rows[6]["status"], "unvisited")
+        self.assertEqual(fetch.call_count, len(replies))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90], [90, 180, 360])
+        self.assertTrue(rows[3]["halted"])
+        self.assertEqual(rows[3]["error"], "http_429")
+        self.assertEqual(rows[6]["status"], "ok")
+
+    def test_persistent_outage_is_bounded_and_leaves_unsent_accounts(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 16)]
+        with patch.object(kol, "fetch_public_page", side_effect=TimeoutError) as fetch, \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual(fetch.call_count, 12)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90], [90, 180, 360])
+        self.assertTrue(rows[11]["halted"])
+        self.assertEqual(rows[12]["status"], "unvisited")
+
+    def test_no_idle_cooldown_after_last_target_in_final_recheck(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 5)]
+        replies = [error(500) for _ in range(3)]
+        replies.append(page(post() | {"author": {"screen_name": "user4", "id": "4"}}))
+        replies.extend(error(500) for _ in range(6))
+        with patch.object(kol, "fetch_public_page", side_effect=replies) as fetch, \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual(fetch.call_count, len(replies))
+        self.assertEqual(sleep.call_args.args, (1,))
+        self.assertEqual([r.get("error") for r in rows], ["http_500"] * 3 + [None])
 
     def test_access_denied_after_cooldown_prevents_all_retries(self):
         with patch.object(kol, "fetch_public_page", side_effect=[error(500), error(502), error(503), error(429)]) as fetch, \
@@ -787,6 +821,40 @@ class PublicKolTests(unittest.TestCase):
                 patch.object(kol, "telegram_send_chunk", side_effect=AssertionError), \
                 patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             self.assertEqual(kol.main(), 2)
+
+    def test_blocked_daily_scan_resumes_only_same_batch_and_window(self):
+        roster = [item | {"user_id": str(i)} for i, item in enumerate(KOLS[:2], 1)]
+        def entry(name, uid, age):
+            return post(age, text=f"Bitcoin market news number {age}") | {
+                "author": {"id": uid, "screen_name": name}}
+
+        for second_key, elapsed, resume in (("day1", 1, True), ("day2", 1, False), ("day1", 7, False)):
+            with self.subTest(key=second_key, elapsed=elapsed), tempfile.TemporaryDirectory() as root, \
+                    patch.multiple(kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json"), \
+                    patch.object(kol, "cn_now", return_value=NOW) as clock, \
+                    patch.object(kol, "parse_kols", return_value=roster), patch.object(kol.time, "sleep"), \
+                    patch.object(kol, "translate_source_to_zh", return_value="比特币市场消息"), \
+                    patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(io.StringIO()), \
+                    redirect_stdout(io.StringIO()):
+                argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key"]
+                with patch.object(kol.sys, "argv", argv + ["day1"]), patch.object(kol, "fetch_public_page", side_effect=[
+                    page(entry("Alice", "1", 10)), page(entry("Bob", "2", 20), cursor="next"),
+                    error(500), error(500), error(500),
+                ]):
+                    self.assertEqual(kol.main(), 2)
+                send.assert_not_called()
+                clock.return_value = NOW + dt.timedelta(hours=elapsed)
+                fresh = [page(entry("Alice", "1", 10)), page(entry("Bob", "2", 20))]
+                with patch.object(kol.sys, "argv", argv + [second_key]), patch.object(
+                    kol, "fetch_public_page", side_effect=[page(entry("Bob", "2", 30))] if resume else fresh,
+                ) as fetch:
+                    self.assertEqual(kol.main(), 0)
+                    self.assertEqual(kol.main(), 0)
+                self.assertEqual([c.args for c in fetch.call_args_list],
+                                 [("@id:2", "next")] if resume else [("@id:1", ""), ("@id:2", "")])
+                self.assertEqual(send.call_count, 1)
+                self.assertIn((NOW if resume else clock.return_value).strftime("%m-%d %H:%M"), send.call_args.args[0])
+                self.assertFalse((Path(root)/"kol-scan.json").exists())
 
     def test_daily_batch_discloses_small_gaps_and_blocks_large_gaps(self):
         roster = [{"name": f"Name{i}", "handle": f"@user{i}", "user_id": str(i + 1)} for i in range(10)]
