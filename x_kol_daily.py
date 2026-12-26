@@ -7154,22 +7154,68 @@ PUBLIC_TRANSIENT_ERRORS = {
     "TimeoutError", "URLError", "ConnectionResetError", "IncompleteRead", "RemoteDisconnected",
 }
 PUBLIC_RETRY_ERRORS = PUBLIC_TRANSIENT_ERRORS | {
-    "http_404", "page_limit", "cursor_loop", "no_progress", "no_verified_original",
+    "http_404", "page_limit", "cursor_loop", "no_progress", "no_verified_original", "recovery_budget",
 }
+
+
+def public_delivery_blocked(results: list[dict[str, Any]]) -> bool:
+    if any(r["status"] == "unvisited" or r.get("halted") for r in results):
+        return True
+    errors = [r["error"] for r in results if r["status"] == "error"]
+    return len(errors) * 10 > len(results) or any(reason not in PUBLIC_RETRY_ERRORS for reason in errors)
+
+
+def recover_public_delivery(
+    results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
+    checkpoint: Callable[[list[dict[str, Any]]], None], budget: RecoveryBudget,
+) -> None:
+    """Resume a blocked daily scan, never the translation or Telegram steps."""
+    for delay in (180, 420):
+        if not public_delivery_blocked(results):
+            return
+        errors = {r["error"] for r in results if r["status"] == "error"}
+        if errors - PUBLIC_RETRY_ERRORS or not errors & PUBLIC_TRANSIENT_ERRORS:
+            return
+        # Continue beyond the interruption first, so the same failing accounts
+        # cannot starve the tail of the roster. Keep checkpoints in roster order.
+        halted = next((i for i, r in enumerate(results) if r.get("halted")), None)
+        start = 0 if halted is None else halted + 1
+        targets = [
+            r for r in results[start:] + results[:start]
+            if r["status"] == "unvisited" or (
+                r.get("error") in PUBLIC_TRANSIENT_ERRORS and r.get("pages_read", 0) < 12
+            )
+        ]
+        if not targets or budget.remaining_seconds < delay + 15:
+            return
+        print(f"[public-recovery] pending={len(targets)} wait={delay}s", file=sys.stderr, flush=True)
+        checkpoint(results)
+        time.sleep(delay)
+        if budget.remaining_seconds < 15:
+            return
+        if halted is not None:
+            results[halted].pop("halted")
+        public_scan_pass(targets, now, hours, limit, lambda _: checkpoint(results),
+                         retrying=True, recovery_budget=budget)
 
 
 def public_scan_pass(
     results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
     checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool = False,
     only: set[str] | None = None, cooldowns: Iterator[int] | None = None,
+    recovery_budget: RecoveryBudget | None = None,
 ) -> bool:
     """Return True if access restrictions or a service outage halted the pass."""
     cutoff = (now.timestamp() - hours * 3600) * 1000
     failures = 0
     transient_streak = 0
     for index, result in enumerate(results, 1):
-        if result["status"] == "ok" or (retrying and result.get("error") not in PUBLIC_RETRY_ERRORS):
+        if result["status"] == "ok":
             continue
+        if retrying and result["status"] == "error" and result.get("error") not in PUBLIC_RETRY_ERRORS:
+            continue
+        if recovery_budget is not None and recovery_budget.remaining_seconds < 15:
+            return True
         handle = result["handle"]
         if only is not None and handle not in only:
             continue
@@ -7203,11 +7249,13 @@ def public_scan_pass(
                     user_id = str(user["id"])
                     stage = "timeline_by_id"
             # A failed first request should not consume an entire pass of page capacity.
-            page_budget = 12 - result.get("pages_read", 0) if retrying else 5
-            if not retrying:
-                result["pages_read"] = 0
+            result["pages_read"] = result.get("pages_read", 0) if retrying else 0
+            page_budget = 12 - result["pages_read"] if retrying else 5
             for page_number in range(page_budget):
                 if error:
+                    break
+                if recovery_budget is not None and recovery_budget.remaining_seconds < 15:
+                    error = "recovery_budget"
                     break
                 if index > 1 or page_number or user_id:
                     time.sleep(1)
@@ -7334,6 +7382,8 @@ def public_scan_pass(
         if checkpoint:
             checkpoint(results)
         label = "public-final-recheck" if only is not None else "public-recheck" if retrying else "public-kol"
+        if recovery_budget is not None:
+            label = "public-recovery"
         print(f"[{label} {index}/{len(results)}] {handle} "
               f"{result.get('error', 'ok')} posts={len(result['tweets'])} stage={stage} page={page_number + 1}",
               file=sys.stderr, flush=True)
@@ -7492,8 +7542,13 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         })
 
     print(f"[public-kol] run={run_id} as_of={now.isoformat()}", file=sys.stderr, flush=True)
+    scan_budget = RecoveryBudget(30 * 60)
     results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous,
                                checkpoint=checkpoint, retry=args.public_retry)
+    if recovery:
+        recover_public_delivery(results, now, args.hours, args.limit,
+                                lambda rows: checkpoint(rows, recovery), scan_budget)
+        checkpoint(results)
     errors = {r["handle"]: r["error"] for r in results if r["status"] == "error"}
     stages = {r["handle"]: r["error_stage"] for r in results if r.get("error_stage")}
     pending = [r["handle"] for r in results if r["status"] == "unvisited"]
@@ -7502,14 +7557,7 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     rows = public_preview_rows(results, args)
     tweets = [row["tweet"] for row in rows]
     stats = {}
-    incomplete = bool(errors or pending)
-    # A few temporarily unavailable accounts should not suppress the entire daily digest.
-    partial_delivery = (
-        deliver and bool(errors) and not pending and len(errors) * 10 <= len(results)
-        and not any(r.get("halted") for r in results)
-        and all(reason in PUBLIC_RETRY_ERRORS for reason in errors.values())
-    )
-    blocked = incomplete and not partial_delivery
+    blocked = public_delivery_blocked(results) if deliver else bool(errors or pending)
     if recovery:
         if blocked and errors and all(reason in PUBLIC_RETRY_ERRORS for reason in errors.values()):
             checkpoint(results, recovery)

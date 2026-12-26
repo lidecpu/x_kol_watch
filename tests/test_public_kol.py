@@ -822,6 +822,93 @@ class PublicKolTests(unittest.TestCase):
                 patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             self.assertEqual(kol.main(), 2)
 
+    def test_daily_outage_recovers_dec26_without_restarting_or_resending(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 66)]
+        first = {2, 3, 6, 7, 11, 12, 13, 14, 16, 17, 18, 23, 29, 38, 48, 54}
+        missing = first - {3, 6, 7, 13}
+        calls = []
+
+        def fetch(handle, cursor):
+            i = int(handle.split(":")[1])
+            attempt = calls.count((i, cursor)) + 1
+            calls.append((i, cursor))
+            author = {"screen_name": f"user{i}", "id": str(i)}
+            if i in (14, 23) and not cursor:
+                return page(post(100+i, text=f"本期市场分析第{i}条") | {"author": author}, cursor="more")
+            if (i in first and attempt == 1) or (i in missing and i <= 29 and attempt == 2):
+                raise error(500)
+            return page(post(90000+i) | {"author": author})
+
+        argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", "20261226:24h:full"]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+        ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                patch.object(kol, "fetch_public_page", side_effect=fetch), patch.object(kol.time, "sleep") as sleep, \
+                patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(io.StringIO()), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(json.loads(output.getvalue().splitlines()[0])["errors"], {})
+            self.assertEqual(sorted(i for i, _ in calls[-12:]), sorted(missing))
+            self.assertEqual(len(calls), 65 + 2 + 13 + 12)
+            for i in (14, 23):
+                self.assertEqual(calls.count((i, "")), 1)
+                self.assertEqual(calls.count((i, "more")), 3)
+                self.assertIn(f"本期市场分析第{i}条", send.call_args.args[0])
+            send.assert_called_once()
+            self.assertFalse((Path(root)/"kol-scan.json").exists())
+            self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90][:3], [90, 180, 360])
+
+    def test_daily_recovery_is_bounded_and_stops_on_restriction(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 21)]
+        argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", "outage"]
+        for code in (500, 401, 403, 429):
+            replies = [error(500) for _ in range(12)] + [error(code) for _ in range(6)]
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+            ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                    patch.object(kol, "fetch_public_page", side_effect=replies) as fetch, \
+                    patch.object(kol.time, "sleep") as sleep, patch.object(kol, "telegram_send_chunk") as send, \
+                    redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(kol.main(), 2)
+                send.assert_not_called()
+                count = 18 if code == 500 else 13
+                self.assertEqual([c.args[0] for c in fetch.call_args_list], [f"@id:{i}" for i in range(1, count+1)])
+                self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90],
+                                 [90, 180, 360, 180] + ([420] if code == 500 else []))
+                cache = Path(root)/"kol-scan.json"
+                self.assertEqual(cache.exists(), code == 500)
+                if cache.exists():
+                    rows = kol.load_json(cache, {})["results"]
+                    self.assertEqual([r["handle"] for r in rows], [r["handle"] for r in roster])
+                    self.assertEqual([r["status"] for r in rows], ["error"]*18 + ["unvisited"]*2)
+
+    def test_daily_recovery_reserves_time_and_never_retries_access_or_identity_errors(self):
+        for reason, remaining in (("http_500", 190), ("http_429", 900), ("identity_mismatch", 900)):
+            results = [dict(KOLS[0], status="error", error="http_500", tweets=[]),
+                       dict(KOLS[1], status="error", error=reason, tweets=[])]
+            with self.subTest(reason=reason), patch.object(kol.time, "sleep", side_effect=AssertionError), \
+                    patch.object(kol, "fetch_public_page", side_effect=AssertionError):
+                kol.recover_public_delivery(results, NOW, 24, 0, lambda _: None, kol.RecoveryBudget(remaining))
+
+    def test_recovery_deadline_preserves_last_page_and_cursor(self):
+        results = [dict(KOLS[0], user_id="1", status="error", error="http_500", tweets=[])]
+        original = post() | {"author": {"screen_name": "Alice", "id": "1"}}
+        with patch.object(kol.time, "monotonic", return_value=0) as clock, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            budget = kol.RecoveryBudget(200)
+
+            def first_page(handle, cursor):
+                clock.return_value = 190
+                return page(original, cursor="next")
+
+            with patch.object(kol, "fetch_public_page", side_effect=first_page) as fetch:
+                kol.recover_public_delivery(results, NOW, 24, 0, lambda _: None, budget)
+            fetch.assert_called_once_with("@id:1", "")
+            self.assertEqual(results[0]["error"], "recovery_budget")
+            self.assertEqual(results[0]["next_page"], "next")
+            self.assertEqual(len(results[0]["tweets"]), 1)
+
     def test_blocked_daily_scan_resumes_only_same_batch_and_window(self):
         roster = [item | {"user_id": str(i)} for i, item in enumerate(KOLS[:2], 1)]
         def entry(name, uid, age):
@@ -839,7 +926,7 @@ class PublicKolTests(unittest.TestCase):
                 argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key"]
                 with patch.object(kol.sys, "argv", argv + ["day1"]), patch.object(kol, "fetch_public_page", side_effect=[
                     page(entry("Alice", "1", 10)), page(entry("Bob", "2", 20), cursor="next"),
-                    error(500), error(500), error(500),
+                    error(500), error(500), error(500), error(500), error(500),
                 ]):
                     self.assertEqual(kol.main(), 2)
                 send.assert_not_called()
