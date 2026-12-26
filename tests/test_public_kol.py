@@ -39,7 +39,7 @@ class PublicKolTests(unittest.TestCase):
         argv = ["kol", "--public-kol", "--send", "--send-once-key", "resume"]
         key = "public-kol:resume"
         args = kol.argparse.Namespace(public_kol=True, send_once_key=key, with_market=False)
-        for done, received in ((0, 0), (6, 6), (6, 7), (8, 9)):
+        for done, received in ((0, 0), (3, 3), (6, 6), (6, 7), (8, 9)):
             with self.subTest(received=received), tempfile.TemporaryDirectory() as root, patch.multiple(
                 kol, SENT_STATE=Path(root)/"sent.json", REPORT_DIR=Path(root), STATE_DIR=Path(root),
             ), patch.object(kol.time, "sleep"), patch.object(kol.sys, "argv", argv), \
@@ -47,6 +47,9 @@ class PublicKolTests(unittest.TestCase):
                     patch.object(kol, "scan_public_kols", side_effect=AssertionError), \
                     patch.dict(kol.os.environ, KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE=""), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                cache = Path(root)/"kol-scan.json"
+                batch = key if done != 6 else "public-kol:other"
+                kol.save_json(cache, {"batch": batch, "stage": "translation"})
                 with patch.object(kol, "telegram_send_chunk", side_effect=[None]*done + [ConnectionResetError()]):
                     with self.assertRaises(ConnectionResetError):
                         kol.telegram_send_reports_once(pages, args)
@@ -67,8 +70,10 @@ class PublicKolTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         kol.main()
                     send.assert_not_called()
+                    self.assertTrue(cache.exists())
                     kol.save_json(path, pages)
                     self.assertEqual(kol.main(), 0)
+                    self.assertEqual(cache.exists(), batch != key)
                     self.assertEqual(kol.main(), 0)
                     self.assertEqual([c.args[0] for c in send.call_args_list], pages[received:])
                     record = kol.load_json(kol.SENT_STATE, {})["sent"][key]
@@ -83,6 +88,45 @@ class PublicKolTests(unittest.TestCase):
                 patch.dict(kol.os.environ, KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE="6"), \
                 patch.object(kol, "scan_public_kols", side_effect=AssertionError), self.assertRaises(RuntimeError):
             kol.main()
+
+    def test_cloud_kol_only_requires_original_batch_evidence_before_scanning(self):
+        key = "20261215:24h:full"
+        argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", key]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, SENT_STATE=Path(root)/"sent.json", REPORT_DIR=Path(root), STATE_DIR=Path(root), cn_now=lambda: NOW,
+        ), patch.dict(kol.os.environ, KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE=""), \
+                patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=[KOLS[0] | {"user_id": "123"}]), \
+                patch.object(kol, "fetch_public_page", side_effect=AssertionError), \
+                patch.object(kol, "telegram_send_chunk", side_effect=AssertionError), redirect_stderr(io.StringIO()):
+            path = Path(root)/"kol-scan.json"
+            for record in ({}, {"completed": False, "sent_at": NOW.isoformat()},
+                           {"completed": True, "sent_at": (NOW-dt.timedelta(hours=7)).isoformat()}):
+                kol.save_json(kol.SENT_STATE, {"sent": {key: record}})
+                with self.assertRaisesRegex(RuntimeError, "original batch"):
+                    kol.main()
+            kol.save_json(kol.SENT_STATE, {"sent": {key: {"completed": True, "sent_at": NOW.isoformat()}}})
+            for batch in ("public-kol:other", "public-kol:" + key):
+                saved = {"batch": batch, "as_of": NOW.isoformat(), "stage": "translation", "results": []}
+                kol.save_json(path, saved)
+                with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+                    kol.main()
+                self.assertEqual(kol.load_json(path, {}), saved)
+
+    def test_cloud_kol_only_allows_recent_market_receipt(self):
+        for key, market in (("20261215:24h:full", "20261215:24h:full"), ("manual", "public-market:manual")):
+            argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", key]
+            data = page(post(10, text="比特币 ETF 今日市场行情更新") | {"author": {"id": "123", "screen_name": "Alice"}})
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, SENT_STATE=Path(root)/"sent.json", REPORT_DIR=Path(root), STATE_DIR=Path(root), cn_now=lambda: NOW,
+            ), patch.dict(kol.os.environ, KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE=""), \
+                    patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=[KOLS[0] | {"user_id": "123"}]), \
+                    patch.object(kol, "fetch_public_page", return_value=data) as fetch, patch.object(kol.time, "sleep"), \
+                    patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                kol.save_json(kol.SENT_STATE, {"sent": {market: {"completed": True, "sent_at": NOW.isoformat()}}})
+                self.assertEqual(kol.main(), 0)
+                self.assertEqual(kol.main(), 0)
+                fetch.assert_called_once()
+                send.assert_called_once()
 
     def test_known_account_uses_verified_id_for_all_pages_and_retry(self):
         user = {"screen_name": "alice", "id": "123", "protected": False}
@@ -708,6 +752,15 @@ class PublicKolTests(unittest.TestCase):
             self.assertIn(f"{label} KOL{n}\n", "\n".join(pages))
         self.assertEqual(sum(kol.telegram_report_row_count(p) for p in pages), 65)
 
+    def test_non_bmp_characters_fit_telegram_pages_without_losing_posts(self):
+        section = "\U0001f4c8" * 2300
+        blocks = [{"title": "Alice", "sections": [section, "正文" * 650], "count": 2}]
+        pages = kol.public_report_pages(blocks, 24, 0)
+        self.assertTrue(all(len(p.encode("utf-16-le")) <= 8192 for p in pages))
+        self.assertEqual("".join(pages).count("\U0001f4c8"), 2300)
+        self.assertEqual("".join(pages).count("正文"), 650)
+        self.assertEqual(sum(map(kol.telegram_report_row_count, pages)), 2)
+
     def test_oversized_section_is_split_without_loss(self):
         blocks = [{"title": "", "sections": ["x" * 5000], "count": 1}]
         pages = kol.public_report_pages(blocks, 24, 0)
@@ -771,6 +824,19 @@ class PublicKolTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [120, 300])
         self.assertEqual(checkpoints[-1], NOW + dt.timedelta(seconds=600))
         self.assertEqual((stats["failed"], stats["deferred"]), (0, 68))
+
+    def test_untranslated_english_is_not_accepted_as_a_chinese_translation(self):
+        text = "Bitcoin trading volume increased after the announcement."
+        rows = [post(text=text)]
+        with patch.object(kol, "translate_source_to_zh", return_value=text), redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False)
+        self.assertEqual((stats["translated"], stats["failed"]), (0, 1))
+        self.assertTrue(kol.translation_needed(rows[0] | {
+            "translation_zh": text, "translation_version": kol.TRANSLATION_VERSION,
+        }))
+        self.assertFalse(kol.translation_needed(rows[0] | {
+            "translation_zh": "公告发布后 Bitcoin 成交量上涨。", "translation_version": kol.TRANSLATION_VERSION,
+        }))
 
     def test_translation_cooldown_handles_http_dates_and_invalid_values(self):
         limited = error(429)
@@ -947,7 +1013,7 @@ class PublicKolTests(unittest.TestCase):
         roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 21)]
         argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", "outage"]
         for code in (500, 401, 403, 429):
-            replies = [error(500) for _ in range(12)] + [error(code) for _ in range(6)]
+            replies = [error(500) for _ in range(12)] + [error(code) for _ in range(6 if code == 500 else 1)]
             with self.subTest(code=code), tempfile.TemporaryDirectory() as root, patch.multiple(
                 kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
             ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \

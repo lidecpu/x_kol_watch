@@ -45,7 +45,7 @@ TELEGRAM_SECTION_SEPARATOR = "━" * TELEGRAM_SECTION_SEPARATOR_WIDTH
 TELEGRAM_VISUAL_GAP = "\u200b"
 TELEGRAM_SEND_RETRIES = 3
 TELEGRAM_RETRY_BASE_SECONDS = 2.0
-TELEGRAM_RETRY_MAX_SECONDS = 30.0
+TELEGRAM_RETRY_MAX_SECONDS = 120.0
 TELEGRAM_RETRYABLE_HTTP_CODES = frozenset({429})
 STABLECOIN_API_URL = "https://stablecoins.llama.fi/stablecoins?includePrices=true"
 ETHEREUM_STAKING_URL = "https://www.validatorqueue.com/"
@@ -221,6 +221,21 @@ class TelegramIPv4HTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         if self._tunnel_host:
             return super().connect()
+        # Only this phase is known to precede the HTTP request. A reset while
+        # writing the POST or reading its reply must not replay the message.
+        for attempt in range(3):
+            try:
+                self._connect_ipv4()
+                return
+            except (ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError, TimeoutError) as exc:
+                if attempt == 2:
+                    raise
+                delay = TELEGRAM_RETRY_BASE_SECONDS * (2 ** attempt)
+                print(f"[telegram-connect] {type(exc).__name__} retry={attempt+1}/2 wait={delay:g}s",
+                      file=sys.stderr, flush=True)
+                time.sleep(delay)
+
+    def _connect_ipv4(self) -> None:
         addresses = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
         last_error: OSError | None = None
         for _, _, _, _, sockaddr in addresses:
@@ -5315,18 +5330,27 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
     return stats
 
 
-def translation_cooldown(exc: urllib.error.HTTPError, minimum: int, now: dt.datetime) -> int:
-    value = (exc.headers or {}).get("Retry-After", "").strip()
+def retry_after_seconds(value: Any, now: dt.datetime) -> int:
+    value = str(value or "").strip()
     if value.isascii() and value.isdigit():
-        # Anything beyond the six-hour checkpoint lifetime cannot be retried here.
-        return max(minimum, int(value) if len(value) <= 8 else 86400)
+        return int(value) if len(value) <= 8 else 86400
     if value:
         try:
             until = email.utils.parsedate_to_datetime(value)
-            return max(minimum, math.ceil((until - now).total_seconds()))
+            return max(0, math.ceil((until - now).total_seconds()))
         except (TypeError, ValueError, OverflowError):
             pass
-    return minimum
+    return 0
+
+
+def translation_cooldown(exc: urllib.error.HTTPError, minimum: int, now: dt.datetime) -> int:
+    return max(minimum, retry_after_seconds((exc.headers or {}).get("Retry-After"), now))
+
+
+def usable_chinese_translation(source: str, translated: str) -> bool:
+    if not re.search(r"[\u4e00-\u9fff]", translated):
+        return False
+    return translated.strip() != source.strip() or not is_mostly_english(source)
 
 
 def translate_rows(
@@ -5363,7 +5387,7 @@ def translate_rows(
             str(row.get("text") or "")
         )
         cached = str(translation_cache.get(key) or "")
-        if cached:
+        if cached and usable_chinese_translation(translation_source, cached):
             row["translation_zh"] = cached
             row["translation_version"] = TRANSLATION_VERSION
             row.pop("translation_error", None)
@@ -5408,8 +5432,8 @@ def translate_rows(
                 item_rows = list(item["rows"])
                 try:
                     translation = future.result()
-                    if not translation:
-                        raise ValueError("empty translation")
+                    if not translation or not usable_chinese_translation(item["translation_source"], translation):
+                        raise ValueError("missing Chinese translation or unchanged source")
                 except Exception as exc:
                     if checkpoint and isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                         minimum = next(cooldowns, None)
@@ -5494,9 +5518,12 @@ def translation_needed(row: dict[str, Any]) -> bool:
     text = str(row.get("text") or "")
     if not is_mostly_english(text):
         return False
-    if not row.get("translation_zh"):
+    translation = str(row.get("translation_zh") or "")
+    if not translation:
         return True
     source = URL_RE.sub("", normalize_translation_source(text)).strip()
+    if not usable_chinese_translation(strip_promo_tail(source), translation):
+        return True
     return int(row.get("translation_version") or 0) < TRANSLATION_VERSION and (
         len(source) > LEGACY_TRANSLATION_LIMIT or FINANCIAL_TOKEN.search(source) is not None
         or strip_promo_tail(source) != source.strip()
@@ -6466,21 +6493,17 @@ def split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
 
 
 def telegram_retry_delay(attempt: int, body: str = "", headers: Any = None) -> float:
-    retry_after = headers.get("Retry-After") if headers is not None else None
-    if retry_after is None:
-        try:
-            payload = json.loads(body)
-        except (TypeError, ValueError):
-            payload = {}
-        parameters = payload.get("parameters")
-        if isinstance(parameters, dict):
-            retry_after = parameters.get("retry_after")
     try:
-        if retry_after is not None:
-            return max(0.0, min(TELEGRAM_RETRY_MAX_SECONDS, float(retry_after)))
+        payload = json.loads(body)
     except (TypeError, ValueError):
-        pass
-    return min(TELEGRAM_RETRY_MAX_SECONDS, TELEGRAM_RETRY_BASE_SECONDS * (2 ** attempt))
+        payload = {}
+    parameters = payload.get("parameters") if isinstance(payload, dict) else None
+    now = cn_now()
+    return max(
+        TELEGRAM_RETRY_BASE_SECONDS * (2 ** attempt),
+        retry_after_seconds((headers or {}).get("Retry-After"), now),
+        retry_after_seconds(parameters.get("retry_after"), now) if isinstance(parameters, dict) else 0,
+    )
 
 
 def telegram_send_chunk(chunk: str) -> None:
@@ -6499,30 +6522,32 @@ def telegram_send_chunk(chunk: str) -> None:
         "disable_web_page_preview": "true",
     }).encode()
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
-    body = ""
     for attempt in range(TELEGRAM_SEND_RETRIES + 1):
         try:
             with TELEGRAM_OPENER.open(req, timeout=30) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
+                data = json.load(resp)
             break
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                body = exc.read().decode("utf-8", errors="replace")
             if exc.code not in TELEGRAM_RETRYABLE_HTTP_CODES or attempt >= TELEGRAM_SEND_RETRIES:
                 hint = " check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID secrets" if exc.code in {400, 401, 403} else ""
                 uncertainty = " send result is uncertain; not retrying" if exc.code in {408, 425, 500, 502, 503, 504} else ""
-                raise RuntimeError(f"telegram HTTP {exc.code}:{hint}{uncertainty} response={body}") from exc
+                raise RuntimeError(f"telegram HTTP {exc.code}:{hint}{uncertainty}") from exc
             delay = telegram_retry_delay(attempt, body, exc.headers)
+            if delay > TELEGRAM_RETRY_MAX_SECONDS:
+                raise RuntimeError(f"telegram HTTP 429: required wait {delay:g}s exceeds retry budget") from exc
             print(
                 f"[telegram-retry] HTTP {exc.code} attempt={attempt + 1}/{TELEGRAM_SEND_RETRIES} delay={delay:.1f}s",
                 file=sys.stderr,
                 flush=True,
             )
             time.sleep(delay)
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise RuntimeError(f"telegram network error; send result is uncertain; not retrying: {exc}") from exc
-    data = json.loads(body)
-    if not data.get("ok"):
-        raise RuntimeError(f"telegram send failed: {body}")
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise RuntimeError(f"telegram {type(exc).__name__}; send result is uncertain; not retrying") from exc
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, dict) or data.get("ok") is not True or type(result.get("message_id")) is not int:
+        raise RuntimeError("invalid Telegram receipt; send result is uncertain; not retrying")
 
 
 def telegram_send(text: str) -> None:
@@ -6896,6 +6921,14 @@ def pending_kol_path(key: str) -> Path:
     return SENT_STATE.with_name("kol-pending-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
 
 
+def clear_completed_kol_state(key: str) -> None:
+    pending_kol_path(key).unlink(missing_ok=True)
+    recovery = SENT_STATE.with_name("kol-scan.json")
+    saved = load_json(recovery, {})
+    if isinstance(saved, dict) and saved.get("batch") == key:
+        recovery.unlink(missing_ok=True)
+
+
 def kol_snapshot_id(key: str, pages: list[str]) -> str:
     # Bind the exact pages to the original batch and destination without storing chat IDs.
     payload = json.dumps([key, os.environ.get("TELEGRAM_CHAT_ID", ""), pages], ensure_ascii=False)
@@ -7058,7 +7091,7 @@ def telegram_send_reports_once(reports: list[str], args: argparse.Namespace, *, 
         if public_pages:
             print(f"[kol-delivery] acknowledged={index+1}/{total_chunks}", file=sys.stderr, flush=True)
     if public_pages and record["completed"]:
-        pending_kol_path(key).unlink(missing_ok=True)
+        clear_completed_kol_state(key)
     return {
         "groups": sent_groups,
         "rows": sent_rows,
@@ -7444,6 +7477,10 @@ def circled_kol_number(number: int) -> str:
     return "".join("⓪①②③④⑤⑥⑦⑧⑨"[int(digit)] for digit in str(number))
 
 
+def telegram_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
 def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: int, *, offset: int = 0) -> list[str]:
     # Keep authors together within a page. Only a post larger than a page needs splitting.
     budget = TELEGRAM_MESSAGE_LIMIT - 80
@@ -7456,26 +7493,28 @@ def public_report_pages(blocks: list[dict[str, Any]], hours: int, group_size: in
             title = f"{circled_kol_number(author_number)} {title}"
         for index, section in enumerate(block["sections"]):
             heading = f"{title}\n" if title and not index else ""
-            if body and (len(body) + 2 + len(heading) + len(section) > budget
+            if body and (telegram_units(body) + 2 + telegram_units(heading) + telegram_units(section) > budget
                          or 0 < group_size <= count):
                 pages.append((body, count))
                 body, count = "", 0
                 if title and index:
                     heading = f"{title}（续）\n"
             count += 1
-            if len(heading) + len(section) > budget:
-                continued = f"{title}（续）\n" if title else "（续）\n"
-                while len(heading) + len(section) > budget:
-                    room = budget - len(heading)
-                    if room <= 0:
-                        raise ValueError("KOL heading exceeds message limit")
-                    split_at = section.rfind("\n", 0, room)
-                    if split_at < room // 2:
-                        split_at = room
-                    pages.append((heading + section[:split_at], count))
-                    count = 0
-                    section = section[split_at:].lstrip("\n")
-                    heading = continued
+            while telegram_units(heading) + telegram_units(section) > budget:
+                room = budget - telegram_units(heading)
+                if room <= 0:
+                    raise ValueError("KOL heading exceeds message limit")
+                # Count code points that fit, excluding a trailing half-surrogate.
+                prefix = section[:room].encode("utf-16-le")[:room * 2].decode("utf-16-le", errors="ignore")
+                if not prefix:
+                    raise ValueError("KOL heading leaves no room for content")
+                split_at = prefix.rfind("\n")
+                if split_at < max(1, len(prefix) // 2):
+                    split_at = len(prefix)
+                pages.append((heading + section[:split_at], count))
+                count = 0
+                section = section[split_at:].lstrip("\n")
+                heading = f"{title}（续）\n" if title else "（续）\n"
             body += ("\n\n" if body else "") + heading + section
     if body:
         pages.append((body, count))
@@ -7536,6 +7575,7 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
             if not sent[args.send_once_key].get("completed"):
                 resume_kol_delivery(args, sent[args.send_once_key], confirmed)
                 return 0
+            clear_completed_kol_state(args.send_once_key)
             print("public KOL delivery already completed")
             return 0
         if confirmed or pending_kol_path(args.send_once_key).exists():
@@ -7544,9 +7584,10 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     state_path = STATE_DIR / f"{run_id}.json"
     # The runner restores the delivery directory, but not the local preview directory.
     recovery = SENT_STATE.with_name("kol-scan.json") if deliver and args.public_retry and not args.with_market else None
+    resend_only = recovery is not None and os.environ.get("KOL_ONLY_RESEND") == "true"
     state = load_json(state_path, {}, strict=True) if args.resume_public else None
     if recovery and recovery.exists():
-        saved = load_json(recovery, {})
+        saved = load_json(recovery, {}, strict=resend_only)
         if (isinstance(saved, dict) and saved.get("batch") == args.send_once_key
                 and saved.get("hours") == args.hours and saved.get("limit") == args.limit
                 and isinstance(saved.get("results"), list) and len(saved["results"]) == len(kols)
@@ -7556,7 +7597,19 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
             if start and dt.timedelta(0) <= now - start <= dt.timedelta(hours=6):
                 state = saved
         if state is None:
+            if resend_only:
+                raise RuntimeError("expired or mismatched KOL checkpoint; refusing to start a new scan")
             recovery.unlink(missing_ok=True)
+    elif resend_only:
+        # The only legitimate first scan in KOL-only mode follows a market-only
+        # delivery. Keep the market key mapping in sync with x-kol-daily.yml.
+        batch = args.send_once_key.removeprefix("public-kol:")
+        market_key = batch if re.fullmatch(r"[0-9]{8}:24h:full", batch) else "public-market:" + batch
+        market = sent.get(market_key, {})
+        sent_at = parse_cache_timestamp(market.get("sent_at"))
+        if (market.get("completed") is not True or not sent_at
+                or not dt.timedelta(0) <= now - sent_at <= dt.timedelta(hours=6)):
+            raise RuntimeError("missing original batch progress or recent market receipt; refusing to start a new scan")
     previous = []
     if args.resume_public or state is not None:
         if not isinstance(state, dict) or state.get("version") != 1:
@@ -7699,16 +7752,14 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         else:
             title, body = content[0].split("\n\n", 1)
             first = f"{title}\n{status}\n\n{body}"
-            if len(split_message(first)) == 1:
+            if len(split_message(first)) == 1 and telegram_units(first) <= 4096:
                 content[0] = first
             else:
                 content = public_report_pages(blocks, args.hours, args.telegram_group_size, offset=1)
                 content.insert(0, f"KOL推文 {args.hours}H | 第1/{len(content)+1}页 | 本页 0\n{status}")
-        if any(len(split_message(p)) != 1 or len(p.encode("utf-16-le")) > 8192 for p in content):
+        if any(len(split_message(p)) != 1 or telegram_units(p) > 4096 for p in content):
             raise ValueError("report exceeds Telegram page budget; no pages sent")
         delivery = telegram_send_reports_once(content, args)
-        if recovery:
-            recovery.unlink(missing_ok=True)
         print(f"sent groups={delivery['groups']} rows={delivery['rows']}")
     return 0
 
