@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import email.utils
 import hashlib
 import http.client
 import json
@@ -5314,9 +5315,24 @@ def translate_tweet_store(limit: int, priority_ids: set[str] | None = None) -> d
     return stats
 
 
+def translation_cooldown(exc: urllib.error.HTTPError, minimum: int, now: dt.datetime) -> int:
+    value = (exc.headers or {}).get("Retry-After", "").strip()
+    if value.isascii() and value.isdigit():
+        # Anything beyond the six-hour checkpoint lifetime cannot be retried here.
+        return max(minimum, int(value) if len(value) <= 8 else 86400)
+    if value:
+        try:
+            until = email.utils.parsedate_to_datetime(value)
+            return max(minimum, math.ceil((until - now).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return minimum
+
+
 def translate_rows(
     rows: list[dict[str, Any]], limit: int, priority_ids: set[str], *, persist: bool,
     budget_seconds: float = TRANSLATION_TOTAL_BUDGET_SECONDS,
+    checkpoint: Callable[[dt.datetime | None], None] | None = None,
 ) -> dict[str, int]:
     priority_needed = sum(
         1
@@ -5364,11 +5380,19 @@ def translate_rows(
     pending_items = list(pending_by_key.values())
     translation_budget = RecoveryBudget(budget_seconds)
     processed_items = 0
-    with ThreadPoolExecutor(max_workers=TRANSLATION_WORKERS) as executor:
-        for offset in range(0, len(pending_items), TRANSLATION_WORKERS):
+    # A delivery shares one provider quota. Keep only one post in flight so
+    # a 429 can suspend the entire queue without losing a concurrent result.
+    workers = 1 if checkpoint else TRANSLATION_WORKERS
+    pause = 1.0 if checkpoint else TRANSLATION_BATCH_PAUSE_SECONDS
+    cooldowns = iter((120, 300))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        while processed_items < len(pending_items):
             if translation_budget.remaining_seconds < 1.0:
+                if checkpoint:
+                    checkpoint(None)
                 break
-            batch = pending_items[offset:offset + TRANSLATION_WORKERS]
+            batch = pending_items[processed_items:processed_items + workers]
+            retry_delay = None
             futures = [
                 (
                     item,
@@ -5387,6 +5411,15 @@ def translate_rows(
                     if not translation:
                         raise ValueError("empty translation")
                 except Exception as exc:
+                    if checkpoint and isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                        minimum = next(cooldowns, None)
+                        now = cn_now()
+                        delay = translation_cooldown(exc, minimum or 600, now)
+                        checkpoint(now + dt.timedelta(seconds=delay))
+                        print(f"[translation-limit] HTTP 429 wait={delay}s completed={processed_items}/{len(pending_items)}",
+                              file=sys.stderr, flush=True)
+                        retry_delay = delay if minimum is not None else 0
+                        break
                     failed += len(item_rows)
                     for row in item_rows:
                         row["translation_error"] = f"{type(exc).__name__}: {exc}"
@@ -5408,11 +5441,15 @@ def translate_rows(
                         row.pop("translation_error", None)
                     translated += len(item_rows)
                 processed_items += 1
-            if (
-                offset + TRANSLATION_WORKERS < len(pending_items)
-                and translation_budget.remaining_seconds > TRANSLATION_BATCH_PAUSE_SECONDS
-            ):
-                time.sleep(TRANSLATION_BATCH_PAUSE_SECONDS)
+            if retry_delay is not None:
+                if not retry_delay or translation_budget.remaining_seconds < retry_delay + TRANSLATION_HTTP_TIMEOUT_SECONDS:
+                    break
+                time.sleep(retry_delay)
+                continue
+            if checkpoint and (processed_items % 10 == 0 or processed_items == len(pending_items)):
+                checkpoint(None)
+            if processed_items < len(pending_items) and translation_budget.remaining_seconds > pause:
+                time.sleep(pause)
     if cache_changed and persist:
         save_json(TRANSLATION_CACHE, translation_cache)
     deferred = over_limit + sum(
@@ -5531,8 +5568,11 @@ def translate_chunk_to_zh(text: str, source_language: str) -> str:
                     return translation.strip()
                 raise ValueError("empty translation response")
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    exc.close()
+                    raise
                 last_error = exc
-                if exc.code not in {400, 408, 425, 429, 500, 502, 503, 504}:
+                if exc.code not in {400, 408, 425, 500, 502, 503, 504}:
                     break
                 if attempt < TRANSLATION_RETRIES:
                     time.sleep(1 + attempt)
@@ -7534,21 +7574,32 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
             print(f"[public-resume] completed={sum(r['status'] == 'ok' for r in previous)}/{len(kols)}",
                   file=sys.stderr, flush=True)
 
-    def checkpoint(results: list[dict[str, Any]], path: Path = state_path) -> None:
+    def checkpoint(results: list[dict[str, Any]], path: Path = state_path, *,
+                   translating: bool = False, retry_at: dt.datetime | None = None) -> None:
         save_json(path, {
             "version": 1, "as_of": now.isoformat(), "hours": args.hours,
             "limit": args.limit, "results": results,
             **({"batch": args.send_once_key} if path == recovery else {}),
+            **({"stage": "translation"} if translating else {}),
+            **({"retry_at": retry_at.isoformat()} if retry_at else {}),
         })
 
     print(f"[public-kol] run={run_id} as_of={now.isoformat()}", file=sys.stderr, flush=True)
-    scan_budget = RecoveryBudget(30 * 60)
-    results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous,
-                               checkpoint=checkpoint, retry=args.public_retry)
-    if recovery:
-        recover_public_delivery(results, now, args.hours, args.limit,
-                                lambda rows: checkpoint(rows, recovery), scan_budget)
-        checkpoint(results)
+    if recovery and state and state.get("stage") == "translation" and not public_delivery_blocked(previous):
+        retry_at = parse_cache_timestamp(state.get("retry_at"))
+        if retry_at and retry_at > cn_now():
+            print(f"[translation-limit] paused until={retry_at.isoformat()}", file=sys.stderr, flush=True)
+            return 2
+        print("[translation-resume] using original scan", file=sys.stderr, flush=True)
+        results = previous
+    else:
+        scan_budget = RecoveryBudget(30 * 60)
+        results = scan_public_kols(kols, now, args.hours, args.limit, previous=previous,
+                                   checkpoint=checkpoint, retry=args.public_retry)
+        if recovery:
+            recover_public_delivery(results, now, args.hours, args.limit,
+                                    lambda rows: checkpoint(rows, recovery), scan_budget)
+            checkpoint(results)
     errors = {r["handle"]: r["error"] for r in results if r["status"] == "error"}
     stages = {r["handle"]: r["error_stage"] for r in results if r.get("error_stage")}
     pending = [r["handle"] for r in results if r["status"] == "unvisited"]
@@ -7558,14 +7609,21 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
     tweets = [row["tweet"] for row in rows]
     stats = {}
     blocked = public_delivery_blocked(results) if deliver else bool(errors or pending)
-    if recovery:
+    if recovery and (blocked or not tweets):
         if blocked and errors and all(reason in PUBLIC_RETRY_ERRORS for reason in errors.values()):
             checkpoint(results, recovery)
         else:
             recovery.unlink(missing_ok=True)
     if tweets and not args.no_translate and not (deliver and blocked):
         budget = PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS if deliver else TRANSLATION_TOTAL_BUDGET_SECONDS
-        stats = translate_rows(tweets, args.translate_limit, set(), persist=False, budget_seconds=budget)
+        progress = None
+        if recovery:
+            def progress(retry_at: dt.datetime | None) -> None:
+                checkpoint(results, recovery, translating=True, retry_at=retry_at)
+
+            progress(None)
+        stats = translate_rows(tweets, args.translate_limit, set(), persist=False,
+                               budget_seconds=budget, checkpoint=progress)
         checkpoint(results)
     omitted = 0
     if deliver and stats.get("failed") and not stats["deferred"]:
@@ -7649,6 +7707,8 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         if any(len(split_message(p)) != 1 or len(p.encode("utf-16-le")) > 8192 for p in content):
             raise ValueError("report exceeds Telegram page budget; no pages sent")
         delivery = telegram_send_reports_once(content, args)
+        if recovery:
+            recovery.unlink(missing_ok=True)
         print(f"sent groups={delivery['groups']} rows={delivery['rows']}")
     return 0
 

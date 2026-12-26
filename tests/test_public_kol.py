@@ -758,6 +758,90 @@ class PublicKolTests(unittest.TestCase):
             self.assertNotIn("https:", text)
             self.assertEqual(kol.telegram_report_row_count(text), 1)
 
+    def test_translation_429_stops_the_whole_queue_and_never_switches_endpoint(self):
+        rows = [post(i, text=f"Bitcoin ETF daily market update number {i}") for i in range(1, 69)]
+        checkpoints = []
+        with patch.object(kol.urllib.request, "urlopen", side_effect=[error(429) for _ in range(3)]) as opened, \
+                patch.object(kol.time, "sleep") as sleep, patch.object(kol, "cn_now", return_value=NOW), \
+                redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False, budget_seconds=900,
+                                       checkpoint=checkpoints.append)
+        self.assertEqual(opened.call_count, 3)
+        self.assertEqual(len({c.args[0].full_url for c in opened.call_args_list}), 1)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [120, 300])
+        self.assertEqual(checkpoints[-1], NOW + dt.timedelta(seconds=600))
+        self.assertEqual((stats["failed"], stats["deferred"]), (0, 68))
+
+    def test_translation_cooldown_handles_http_dates_and_invalid_values(self):
+        limited = error(429)
+        self.addCleanup(limited.close)
+        for value, expected in (("Mon, 14 Dec 2026 18:05:00 GMT", 300), ("invalid", 120), ("0", 120)):
+            limited.headers["Retry-After"] = value
+            self.assertEqual(kol.translation_cooldown(limited, 120, NOW), expected)
+
+    def test_translation_429_waits_for_provider_then_retries_only_current_post(self):
+        rows = [post(i, text=f"Bitcoin ETF daily market update number {i}") for i in range(1, 4)]
+        limited = error(429)
+        self.addCleanup(limited.close)
+        limited.headers["Retry-After"] = "240"
+        with patch.object(kol, "translate_source_to_zh", side_effect=["甲", limited, "乙", "丙"]) as translate, \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False, budget_seconds=900, checkpoint=lambda _: None)
+        self.assertEqual([r["translation_zh"] for r in rows], ["甲", "乙", "丙"])
+        self.assertEqual(translate.call_args_list[1], translate.call_args_list[2])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 2], [240])
+        self.assertEqual((stats["translated"], stats["deferred"]), (3, 0))
+
+    def test_translation_budget_saves_progress_before_ten_items(self):
+        rows = [post(i, text=f"Bitcoin ETF daily market update number {i}") for i in range(1, 4)]
+        saved = []
+        with patch.object(kol.time, "monotonic", return_value=0) as clock, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            def translate(*args):
+                clock.return_value = 100
+                return "市场消息"
+
+            with patch.object(kol, "translate_source_to_zh", side_effect=translate):
+                stats = kol.translate_rows(rows, 0, set(), persist=False, budget_seconds=60,
+                                           checkpoint=lambda _: saved.append(sum("translation_zh" in r for r in rows)))
+        self.assertEqual(saved, [1])
+        self.assertEqual((stats["translated"], stats["deferred"]), (1, 2))
+
+    def test_translation_checkpoint_survives_rate_limit_without_rescan_or_duplicate_send(self):
+        roster = [KOLS[0] | {"user_id": "123"}]
+        data = page(*(post(i, text=f"Bitcoin daily market update number {i}") | {
+            "author": {"id": "123", "screen_name": "Alice"}} for i in range(1, 4)))
+        argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", "throttle"]
+        limited = error(429)
+        self.addCleanup(limited.close)
+        limited.headers["Retry-After"] = "1200"
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json",
+        ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                patch.object(kol, "cn_now", return_value=NOW) as clock, patch.object(kol.time, "sleep"), \
+                patch.object(kol, "fetch_public_page", return_value=data) as fetch, \
+                patch.object(kol, "translate_source_to_zh", side_effect=["第一条市场消息", limited,
+                                                                      "第二条市场消息", "第三条市场消息"]) as translate, \
+                patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            self.assertEqual(kol.main(), 2)
+            path = Path(root)/"kol-scan.json"
+            saved = kol.load_json(path, {})
+            self.assertEqual(saved["batch"], "public-kol:throttle")
+            self.assertEqual(saved["results"][0]["tweets"][0]["translation_zh"], "第一条市场消息")
+            clock.return_value = NOW + dt.timedelta(minutes=5)
+            self.assertEqual(kol.main(), 2)
+            self.assertEqual(translate.call_count, 2)
+            send.assert_not_called()
+            clock.return_value = NOW + dt.timedelta(minutes=21)
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(kol.main(), 0)
+            fetch.assert_called_once()
+            self.assertEqual(translate.call_count, 4)
+            send.assert_called_once()
+            self.assertIn("第一条市场消息", send.call_args.args[0])
+            self.assertNotIn("Bitcoin daily", send.call_args.args[0])
+            self.assertFalse(path.exists())
+
     def test_daily_delivery_finishes_slow_translations_beyond_preview_budget(self):
         roster = [dict(name=f"Name{i}", handle=f"@user{i}", user_id=str(i + 1)) for i in range(65)]
         results = [dict(r, status="ok", tweets=[]) for r in roster]
