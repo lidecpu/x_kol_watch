@@ -290,7 +290,41 @@ class PublicKolTests(unittest.TestCase):
             with self.subTest(failed=failed):
                 self.check_daily_recovery(failed, waits)
 
-    def check_daily_recovery(self, failed, waits):
+    def test_mixed_500_outage_does_not_exhaust_cooldowns_before_rechecks(self):
+        failed = {1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 23, 24, 26, 27, 32, 33, 34,
+                  35, 36, 38, 39, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51, 52,
+                  53, 62, 63, 64, 65}
+        self.check_daily_recovery(failed, [90, 180, 360], short=4)
+
+    def test_short_cooldown_never_overrides_restrictions(self):
+        replies = [error(500) for _ in range(6)]
+        replies.append(page(post() | {"author": {"screen_name": "user7", "id": "7"}}))
+        replies.extend([error(500), error(500), error(500), error(429)])
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 13)]
+        with patch.object(kol, "fetch_public_page", side_effect=replies) as fetch, \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] > 1], [90, 180, 20])
+        self.assertEqual(fetch.call_count, 11)
+        self.assertEqual(rows[10]["error"], "http_429")
+        self.assertEqual(rows[11]["status"], "unvisited")
+
+    def test_final_recheck_uses_short_wait_after_verified_progress(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 9)]
+
+        def success(i):
+            return page(post() | {"author": {"screen_name": f"user{i}", "id": str(i)}})
+
+        replies = [error(500) for _ in range(6)] + [success(7), error(500)]
+        replies += [error(500), error(500), success(3), error(500), error(500), success(6), error(500)]
+        replies += [success(1), error(500), error(500), error(500), success(8)]
+        with patch.object(kol, "fetch_public_page", side_effect=replies), \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] > 1], [90, 180, 30, 60, 20])
+        self.assertEqual(rows[-1]["status"], "ok")
+
+    def check_daily_recovery(self, failed, waits, short=0):
         roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 66)]
         calls = []
 
@@ -307,6 +341,7 @@ class PublicKolTests(unittest.TestCase):
             rows = kol.scan_public_kols(roster, NOW, 24, 0, retry=True)
         self.assertEqual(calls, list(range(1, 66)) + sorted(failed))
         self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90], waits)
+        self.assertEqual(sum(c.args[0] == 20 for c in sleep.call_args_list), short)
         self.assertTrue(all(r["status"] == "ok" and len(r["tweets"]) == 1 for r in rows))
         self.assertFalse(any(r.get("halted") for r in rows))
 

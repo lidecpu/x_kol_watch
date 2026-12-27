@@ -8,6 +8,33 @@ import x_kol_daily as kol
 
 
 class TranslationDetectionTests(unittest.TestCase):
+    def test_partial_translation_cannot_hide_a_copied_english_sentence(self):
+        source = "Market update.\nThese wallets have received a total of 100 BTC."
+        self.assertFalse(kol.usable_chinese_translation(
+            source, "市场动态。\nThese wallets have received a total of 100 枚 BTC。"))
+        self.assertTrue(kol.usable_chinese_translation(
+            "Wallets received funds from Coinbase Prime.", "钱包从 Coinbase Prime 收到了资金。"))
+
+    def test_received_amounts_keep_source_quantity_and_valuation_together(self):
+        text = ("Wallets received another 250 bitcoin:native ($12M) from Coinbase Prime.\n"
+                "They received a total of 1,200 BTC ($58M) from Coinbase Prime.")
+
+        def translate(masked, language):
+            self.assertNotIn("250", masked)
+            self.assertNotIn("1,200", masked)
+            self.assertNotIn("Prime", masked)
+            return masked.replace("Wallets received an additional transfer of", "钱包又收到").replace(
+                "They received transfers totaling", "累计收到")
+
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=translate):
+            result = kol.translate_source_to_zh(text, "en")
+        self.assertIn("钱包又收到 来自 Coinbase Prime 的 250枚 BTC（原生，价值 $12M）", result)
+        self.assertIn("累计收到 来自 Coinbase Prime 的 1,200枚 BTC（价值 $58M）", result)
+
+        with patch.object(kol, "translate_chunk_to_zh", return_value="丢失收款字段"), \
+                self.assertRaises(ValueError):
+            kol.translate_source_to_zh(text, "en")
+
     def test_position_headings_are_financial_only_before_amounts(self):
         text = "OPEN POSITIONS\nShorts: a video\nLongs: $48.19M\nShorts: $48.81M"
         with patch.object(kol, "translate_chunk_to_zh", side_effect=lambda s, _: s):

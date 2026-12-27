@@ -23,7 +23,7 @@ from contextlib import ExitStack
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -5340,6 +5340,11 @@ def translation_cooldown(exc: urllib.error.HTTPError, minimum: int, now: dt.date
 def usable_chinese_translation(source: str, translated: str) -> bool:
     if not re.search(r"[\u4e00-\u9fff]", translated):
         return False
+    # A translated heading must not disguise a copied English sentence below it.
+    for line in re.split(r"\n+|(?<=[.!?])\s+", translated):
+        words = re.match(r"^[\s•*-]*([A-Za-z]+(?:[ \t]+[A-Za-z]+){5,})\b", line)
+        if words and words[1].lower() in source.lower():
+            return False
     return translated.strip() != source.strip() or not is_mostly_english(source)
 
 
@@ -5835,6 +5840,31 @@ def bind_market_fields(masked: str, literals: list[str]) -> str:
     def bind(value: str) -> str:
         literals.append(value)
         return f"ZXQ{len(literals)-1}QXZ"
+
+    def receipt(m: re.Match[str]) -> str:
+        amount, venue = (literals[int(m[key])] for key in ("value", "venue"))
+        if not amount.startswith("$") or venue not in {"Coinbase", "Hyperliquid"}:
+            return m[0]
+        if m["prime"] and venue != "Coinbase":
+            return m[0]
+        coin = m["coin"].upper()
+        native = coin.endswith(":NATIVE")
+        if native:
+            coin = "BTC" if coin == "BITCOIN:NATIVE" else "ETH"
+        source = venue + (m["prime"] or "")
+        qualifier = (m["qualifier"] or "").lower()
+        wording = {"another ": "an additional transfer of ", "a total of ": "transfers totaling "}
+        return "received " + wording.get(qualifier, "a transfer of ") + bind(
+            f"来自 {source} 的 {m['qty']}枚 {coin}（{'原生，' if native else ''}价值 {amount}）"
+        )
+
+    # Chinese moves the sender before the quantity. Bind each transfer separately.
+    masked = re.sub(
+        rf"\breceived (?P<qualifier>another |a total of )?(?P<qty>{AMOUNT}) "
+        r"(?P<coin>BTC|ETH|bitcoin:native|ethereum:native) \(ZXQ(?P<value>\d+)QXZ\) "
+        r"from ZXQ(?P<venue>\d+)QXZ(?P<prime> Prime)?(?=[.!?]?[ \t]*$)",
+        receipt, masked, flags=re.I | re.M,
+    )
 
     def position(m: re.Match[str]) -> str:
         quantity, value, venue = (literals[int(m[key])] for key in ("qty", "value", "venue"))
@@ -7364,6 +7394,20 @@ def public_post(
     }
 
 
+class PublicScanCooldowns:
+    """One bounded backoff schedule shared by the initial scan and both rechecks."""
+
+    def __init__(self) -> None:
+        self.delays = [90, 180, 360]
+        self.short_remaining = 4
+
+    def next_pause(self, progressed: bool) -> int:
+        if len(self.delays) <= 1 and progressed and self.short_remaining:
+            self.short_remaining -= 1
+            return 20
+        return self.delays.pop(0) if self.delays else 0
+
+
 def scan_public_kols(
     kols: list[dict[str, str]], now: dt.datetime, hours: int, limit: int,
     *, previous: list[dict[str, Any]] | None = None,
@@ -7380,8 +7424,7 @@ def scan_public_kols(
             raise ValueError("public account ID changed; start a fresh scan")
         if kol.get("user_id"):
             result["user_id"] = kol["user_id"]
-    # One shared wait budget for the entire run, including both rechecks.
-    cooldowns = iter((90, 180, 360)) if retry else None
+    cooldowns = PublicScanCooldowns() if retry else None
     stopped = public_scan_pass(results, now, hours, limit, checkpoint, cooldowns=cooldowns)
     if stopped or not retry:
         return results
@@ -7472,13 +7515,14 @@ def recover_public_delivery(
 def public_scan_pass(
     results: list[dict[str, Any]], now: dt.datetime, hours: int, limit: int,
     checkpoint: Callable[[list[dict[str, Any]]], None] | None, *, retrying: bool = False,
-    only: set[str] | None = None, cooldowns: Iterator[int] | None = None,
+    only: set[str] | None = None, cooldowns: PublicScanCooldowns | None = None,
     recovery_budget: RecoveryBudget | None = None,
 ) -> bool:
     """Return True if access restrictions or a service outage halted the pass."""
     cutoff = (now.timestamp() - hours * 3600) * 1000
     failures = 0
     transient_streak = 0
+    progressed = False
     targets = [
         (index, r) for index, r in enumerate(results, 1)
         if r["status"] != "ok" and (only is None or r["handle"] in only)
@@ -7651,13 +7695,14 @@ def public_scan_pass(
                           error=error or ("invalid_post" if invalid else "no_verified_original"))
         else:
             result["status"] = "ok"
+            progressed = True
         result.pop("halted", None)
         transient_streak = transient_streak + 1 if error in PUBLIC_TRANSIENT_ERRORS else 0
         # A pass-ending streak is handled by the next scheduled recheck. Don't
         # spend a shared cooldown when no request can follow it in this pass.
         at_end = index == targets[-1][0]
         can_cool = cooldowns is not None and transient_streak >= 3
-        pause = next(cooldowns, 0) if can_cool and not at_end else 0
+        pause = cooldowns.next_pause(progressed) if can_cool and not at_end else 0
         recheck_tail = at_end and can_cool and only is None
         if stop or (failures >= 3 and not pause and not recheck_tail):
             result["halted"] = True
@@ -7675,6 +7720,7 @@ def public_scan_pass(
             print(f"[public-cooldown] after={index} reason={error} wait={pause}s", file=sys.stderr, flush=True)
             time.sleep(pause)
             failures = transient_streak = 0
+            progressed = False
     return False
 
 
