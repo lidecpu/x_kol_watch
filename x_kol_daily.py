@@ -5370,9 +5370,9 @@ def translate_rows(
     rows: list[dict[str, Any]], limit: int, priority_ids: set[str], *, persist: bool,
     budget_seconds: float = TRANSLATION_TOTAL_BUDGET_SECONDS,
     checkpoint: Callable[[dt.datetime | None], None] | None = None,
-    offline_fallback: bool = False, retry_at: dt.datetime | None = None,
+    offline_fallback: bool = False, retry_at: dt.datetime | None = None, offline_only: bool = False,
 ) -> dict[str, int]:
-    if (offline_fallback or retry_at) and (persist or not checkpoint):
+    if (offline_only or offline_fallback or retry_at) and (persist or not checkpoint):
         raise ValueError("offline translation requires an isolated delivery checkpoint")
     priority_needed = sum(
         1
@@ -5420,26 +5420,29 @@ def translate_rows(
     pending_items = list(pending_by_key.values())
     translation_budget = RecoveryBudget(budget_seconds)
     processed_items = 0
-    # A delivery shares one provider quota. Keep only one post in flight so
-    # a 429 can suspend the entire queue without losing a concurrent result.
+    # Google stays serial on delivery. Only local inference can fill multiple slots.
     workers = 1 if checkpoint else TRANSLATION_WORKERS
+    slots = workers
+    if offline_only or offline_fallback:
+        from offline_translation import SLOTS
+        slots = SLOTS
     pause = 1.0 if checkpoint else TRANSLATION_BATCH_PAUSE_SECONDS
     cooldowns = iter((120, 300))
     offline = None
     offline_attempted = False
-    with ExitStack() as resources, ThreadPoolExecutor(max_workers=workers) as executor:
-        if pending_items and retry_at and retry_at > cn_now():
+    with ExitStack() as resources, ThreadPoolExecutor(max_workers=slots) as executor:
+        if pending_items and (offline_only or retry_at and retry_at > cn_now()):
             offline_attempted = True
-            if offline_fallback:
+            if offline_only or offline_fallback:
                 offline = load_offline_translator(resources, translation_budget)
         while processed_items < len(pending_items):
-            if offline_attempted and not offline and retry_at and retry_at > cn_now():
+            if not offline and (offline_only or retry_at and retry_at > cn_now()):
                 break
             if translation_budget.remaining_seconds < 1.0:
                 if checkpoint:
                     checkpoint(retry_at)
                 break
-            batch = pending_items[processed_items:processed_items + workers]
+            batch = pending_items[processed_items:processed_items + (slots if offline else workers)]
             retry_delay = None
             futures = [
                 (
@@ -5482,15 +5485,16 @@ def translate_rows(
                     detail = "offline quality check failed" if offline else str(exc)[:120]
                     for row in item_rows:
                         row["translation_error"] = f"{type(exc).__name__}: {detail}"
-                    first_row = item_rows[0]
-                    print(
-                        f"[translation-error] id={first_row.get('id') or tweet_id(first_row)} "
-                        f"handle={first_row.get('handle') or '?'} "
-                        f"rows={len(item_rows)} type={type(exc).__name__} "
-                        f"detail={detail}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    if not offline_only:
+                        first_row = item_rows[0]
+                        print(
+                            f"[translation-error] id={first_row.get('id') or tweet_id(first_row)} "
+                            f"handle={first_row.get('handle') or '?'} "
+                            f"rows={len(item_rows)} type={type(exc).__name__} "
+                            f"detail={detail}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                 else:
                     translation_cache[str(item["key"])] = translation
                     cache_changed = True
@@ -5504,6 +5508,12 @@ def translate_rows(
                         row.pop("translation_error", None)
                     translated += len(item_rows)
                 processed_items += 1
+                if checkpoint and (processed_items % 10 == 0 or processed_items == len(pending_items)):
+                    checkpoint(retry_at)
+                    if offline:
+                        print(f"[translation-offline] processed={processed_items}/{len(pending_items)} "
+                              f"failed={failed} elapsed={translation_budget.spent_seconds:.1f}s",
+                              file=sys.stderr, flush=True)
             if retry_delay is not None:
                 if retry_delay and offline:
                     continue
@@ -5512,8 +5522,6 @@ def translate_rows(
                 time.sleep(retry_delay)
                 retry_at = None
                 continue
-            if checkpoint and (processed_items % 10 == 0 or processed_items == len(pending_items)):
-                checkpoint(retry_at)
             if not offline and processed_items < len(pending_items) and translation_budget.remaining_seconds > pause:
                 time.sleep(pause)
     if cache_changed and persist:
@@ -5558,7 +5566,7 @@ def apply_store_translations(results: list[dict[str, Any]]) -> None:
 
 def translation_needed(row: dict[str, Any]) -> bool:
     text = str(row.get("text") or "")
-    if not is_mostly_english(text):
+    if not is_mostly_english(strip_promo_tail(text)):
         return False
     translation = str(row.get("translation_zh") or "")
     if not translation:
@@ -5667,6 +5675,8 @@ PROMO_TAIL = re.compile(
 
 
 def strip_promo_tail(text: str) -> str:
+    text = re.sub(r"\s*(?:[-—]{20,}\s*#\s*Bitget|#\s*Bitget\s*来了就是\s*VIP[！!]).*$",
+                  "", text, flags=re.IGNORECASE | re.DOTALL)
     return PROMO_TAIL.sub("", text.strip()).strip()
 
 
@@ -5843,18 +5853,6 @@ def clean_report_text(text: str) -> str:
     }
     for old, new in replacements.items():
         text = text.replace(old, new)
-    text = re.sub(
-        r"\s*[-—]{20,}\s*#\s*Bitget.*$",
-        "",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    text = re.sub(
-        r"\s*#\s*Bitget\s*来了就是\s*VIP[！!].*$",
-        "",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
     text = strip_promo_tail(URL_RE.sub("", text))
     text = re.sub(r"\b(?:x\.com|twitter\.com)\s*/\s*\S+", "", text, flags=re.IGNORECASE)
     text = re.sub(r"地址[:：]\s*\S+(?:\s*…)?", "", text, flags=re.IGNORECASE)

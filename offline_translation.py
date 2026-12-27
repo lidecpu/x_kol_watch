@@ -1,8 +1,6 @@
 """Pinned local translation runtime. Model acquisition is separate from inference."""
 
 import argparse
-from collections import Counter
-from contextlib import closing
 import datetime as dt
 import hashlib
 import http.client
@@ -21,10 +19,11 @@ import zipfile
 
 
 REVISION = "f6d5376be1edb4d416d56da11e5397a961aca8ae"
-MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v1"
+MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v2"
 MODEL_DIR = Path(__file__).resolve().parent / "state" / "offline-en-zh"
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
 BUILD = "b13733"
+SLOTS = 4
 WINDOWS = os.name == "nt"
 RUNTIME = f"llama-{BUILD}-bin-" + ("win-cpu-x64.zip" if WINDOWS else "ubuntu-x64.tar.gz")
 FILES = {
@@ -76,21 +75,44 @@ PROMPT = (
 )
 MARKER = re.compile(r"ZXQ\d+QXZ|\[\[KOL\d+\]\]", re.I)
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
+MONTHS = {name: i for i, name in enumerate(
+    "January February March April May June July August September October November December".split(), 1
+)}
+MONTHS.update({name[:3]: i for name, i in MONTHS.items()})
+MONTH = r"(?P<month>" + "|".join(MONTHS) + r")"
+DAY = r"(?P<day>0?[1-9]|[12][0-9]|3[01])(?:st|nd|rd|th)?"
+
+
+def normalize_dates(text: str) -> str:
+    # Render explicit dates before matching numeric sequences. A standalone
+    # month name, especially "May", is not sufficient evidence of a date.
+    def month_day(match):
+        return f"{MONTHS[match['month']]}月{int(match['day'])}日"
+
+    text = re.sub(rf"\b{DAY} {MONTH}\b", month_day, text)
+    text = re.sub(rf"\b{MONTH} {DAY}\b", month_day, text)
+    return re.sub(rf"\b{MONTH} ((?:19|20)\d\d)\b", lambda m: f"{m[2]}年{MONTHS[m[1]]}月", text)
 
 
 def check_output(text: str, output: str) -> None:
     def numbers(value):
-        return NUMBER.findall(MARKER.sub(" ", re.sub(r"(?<=\d),(?=\d{3}\b)", "", value)))
+        return NUMBER.findall(MARKER.sub(" ", re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", value)))
 
     if not output or re.search(r"<[|/]|https?://|(.{8,80})\1{3,}|ZXQ|QXZ|\[\[KOL", MARKER.sub(" ", output), re.I):
         raise ValueError("invalid offline response")
     if numbers(text) != numbers(output):
         raise ValueError("offline translation changed numbers")
-    if re.search(r"\b(?:not|never|without|cannot)\b|n['’]t\b", text, re.I) and not re.search(r"[不未没无否勿别拒]", output):
+    if re.search(r"\b(?:not|never|without|cannot)\b|n['’]t\b", text, re.I) and not re.search(r"[不未没无否勿别拒非]", output):
         raise ValueError("offline translation lost negation")
+    if "PPI" in text and "CPI" not in text and re.search(r"消费者|居民消费", output):
+        raise ValueError("offline translation confused price indices")
     for side, term in (("long", "多"), ("short", "空")):
         if re.search(rf"\b(?:{side} positions?|(?:went|go) {side})\b", text, re.I) and term not in output:
             raise ValueError("offline translation lost position direction")
+        for verb, action in (("open(?:ed|ing)?", "开|建立|建仓|做"), ("clos(?:e|ed|ing)", "平|关闭|了结")):
+            if re.search(rf"\b{verb} (?:(?:a|the|my|his|her|its|their) )?{side} positions?\b", text, re.I):
+                if not re.search(rf"(?:{action})[^，。；\n]{{0,10}}{term}|{term}(?:头|仓)[^，。；\n]{{0,6}}(?:{action})", output):
+                    raise ValueError("offline translation lost position action")
 
 
 class OfflineTranslator:
@@ -127,7 +149,8 @@ class OfflineTranslator:
         env["LLAMA_API_KEY"] = self.key
         self.proc = subprocess.Popen([
             str(exe), "-m", str(MODEL_DIR / MODEL), "--host", "127.0.0.1", "--port", str(self.port),
-            "--offline", "--no-webui", "--no-warmup", "-np", "1", "-c", "4096", "-t", "3",
+            "--offline", "--no-webui", "--no-warmup", "-np", str(SLOTS), "-c", str(SLOTS * 4096),
+            "-t", "2", "-tb", "2",
         ], cwd=exe.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=env, creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
         until = min(self.deadline, time.monotonic() + 45)
@@ -161,7 +184,10 @@ class OfflineTranslator:
             response = conn.getresponse()
             if response.status != 200:
                 raise OSError(f"offline status {response.status}")
-            return json.load(response)
+            try:
+                return json.load(response)
+            except ValueError as exc:
+                raise RuntimeError("invalid offline runtime response") from exc
         finally:
             conn.close()
 
@@ -173,17 +199,21 @@ class OfflineTranslator:
             "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
             "chat_template_kwargs": {"enable_thinking": False},
             "temperature": 0, "max_tokens": min(1400, max(96, len(text) + 32)),
-        }, min(remaining, 120))
-        choice = reply["choices"][0]
+        }, min(remaining, 210))
+        try:
+            choice = reply["choices"][0]
+            output = choice["message"]["content"].strip()
+        except (TypeError, IndexError, KeyError, AttributeError) as exc:
+            raise RuntimeError("missing offline runtime response") from exc
         if choice.get("finish_reason") != "stop":
             raise ValueError("incomplete offline output")
-        output = choice["message"]["content"].strip()
         check_output(text, output)
         return output
 
     def translate_chunk(self, text: str, language: str) -> str:
         if language not in ("auto", "en") or "<|" in text:
             raise ValueError("unsupported offline input")
+        text = normalize_dates(text)
         try:
             return self.infer(text)
         except ValueError:
@@ -215,20 +245,12 @@ def preview_checkpoint(batch: str) -> None:
     if not pending:
         raise SystemExit("No pending translations")
     started = time.monotonic()
-    failed = Counter()
-    with closing(OfflineTranslator(started + kol.PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS)) as model:
-        for tweet in pending:
-            _, text, language = kol.translation_request(tweet["text"])
-            try:
-                translated = kol.translate_source_to_zh(text, language, translate_chunk=model.translate_chunk)
-                if not kol.usable_chinese_translation(text, translated):
-                    raise ValueError("unchanged")
-            except ValueError:
-                failed["quality"] += 1
+    stats = kol.translate_rows(pending, 0, set(), persist=False, offline_only=True, checkpoint=lambda _: None,
+                               budget_seconds=kol.PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS)
     elapsed = time.monotonic() - started
-    print(json.dumps({"selected": len(rows), "pending": len(pending), "accepted": len(pending)-sum(failed.values()),
-                      "failed": failed, "elapsed_seconds": round(elapsed, 1)}))
-    if sum(failed.values()) * 10 > len(rows) or elapsed >= kol.PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS:
+    print(json.dumps({"selected": len(rows), "pending": len(pending), "accepted": stats["translated"],
+                      "failed": stats["failed"], "deferred": stats["deferred"], "elapsed_seconds": round(elapsed, 1)}))
+    if stats["deferred"] or stats["failed"] * 10 > len(rows) or elapsed >= kol.PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS:
         raise SystemExit("Offline delivery would be blocked")
 
 

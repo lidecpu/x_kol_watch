@@ -13,16 +13,62 @@ import x_kol_daily as kol
 
 
 class OfflineTranslationTests(unittest.TestCase):
+    def test_promo_tail_does_not_send_chinese_original_to_translator(self):
+        chinese = "今天交易量增加，BTC 价格上涨 2%。"
+        promo = "\n\n-------------------------\n#Bitget 来了就是VIP!Crypto、美股、CFD"
+        self.assertFalse(kol.translation_needed({"text": chinese + promo}))
+        self.assertEqual(kol.clean_report_text(chinese + promo), chinese)
+        english = "比特币行情：The market did not rally."
+        self.assertTrue(kol.translation_needed({"text": english + promo}))
+        self.assertEqual(kol.translation_request(english + promo)[1], kol.normalize_translation_source(english))
+        self.assertTrue(kol.translation_needed({"text": "#Bitget publishes its monthly market report."}))
+
+    def test_preview_is_read_only_and_rejects_the_wrong_batch(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(kol, "SENT_STATE", Path(root)/"sent.json"), \
+                patch.object(kol, "telegram_send_chunk", side_effect=AssertionError), \
+                patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError), \
+                patch.object(kol, "fetch_public_page", side_effect=AssertionError), \
+                patch.object(offline, "OfflineTranslator") as load, redirect_stdout(io.StringIO()) as log:
+            path = Path(root)/"kol-scan.json"
+            tweet = {"text": "Bitcoin ETF trading volume increased after the announcement."}
+            kol.save_json(path, {"batch": "public-kol:sample", "stage": "translation",
+                                 "as_of": kol.cn_now().isoformat(), "results": [
+                                     {"handle": "@user", "name": "User", "status": "ok", "tweets": [tweet]}]})
+            saved = path.read_bytes()
+            with self.assertRaises(SystemExit):
+                offline.preview_checkpoint("other")
+            load.assert_not_called()
+            load.return_value.translate_chunk.return_value = "公告后比特币成交量上升。"
+            offline.preview_checkpoint("sample")
+            self.assertEqual(json.loads(log.getvalue())["accepted"], 1)
+            self.assertNotIn("Bitcoin", log.getvalue())
+            self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(list(Path(root).iterdir()), [path])
+
     def test_reject_unverified_numbers_polarity_position_or_partial_markers(self):
         for source, output in (
             ("Bitcoin fell by 25 points.", "比特币跌了52点。"),
             ("The Fed did not cut rates.", "美联储降息。"),
             ("I opened a short position.", "我开了多仓。"),
+            ("I closed my short position.", "我开了空仓。"),
+            ("I opened a long position.", "我平了多仓。"),
             ("BTC moved ZXQ0QXZ.", "BTC 转账 ZXQ0QXZ ZXQ。"),
             ("BTC sold off.", "卖出 " + "重复的内容不应出现。" * 4),
+            ("PPI fell.", "消费者物价指数（PPI）下跌。"),
         ):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 offline.check_output(source, output)
+        offline.check_output("I closed my short position.", "我平了空仓。")
+        offline.check_output("I opened a long position.", "我开仓做多。")
+
+    def test_offline_dates_preserve_numbers_and_do_not_change_modal_may(self):
+        text = "May I buy on 18 Dec or January 5th? October 2026."
+        normalized = offline.normalize_dates(text)
+        self.assertEqual(normalized, "May I buy on 12月18日 or 1月5日? 2026年10月.")
+        offline.check_output(normalized, "我可以在12月18日或1月5日购买吗？2026年10月。")
+        offline.check_output("This is not a 1,733x gain.", "这并非1733倍的涨幅。")
+        with self.assertRaises(ValueError):
+            offline.check_output(normalized, "我可以在12月17日或1月5日购买吗？2026年10月。")
 
     def test_runtime_crash_defers_remaining_rows_and_closes_process(self):
         rows = [{"text": f"Bitcoin trading has increased by {i} points."} for i in range(4)]
@@ -37,6 +83,34 @@ class OfflineTranslationTests(unittest.TestCase):
         self.assertEqual((stats["translated"], stats["failed"], stats["deferred"]), (1, 0, 3))
         self.assertEqual(saved[-1], until)
         self.assertNotIn("internal data", logs.getvalue())
+        model.close.assert_called_once()
+
+    def test_runtime_protocol_failure_never_counts_as_omittable_item(self):
+        model = offline.OfflineTranslator.__new__(offline.OfflineTranslator)
+        model.deadline = offline.time.monotonic() + 30
+        with patch.object(model, "request", return_value={"choices": []}), self.assertRaises(RuntimeError):
+            model.translate_chunk("The Fed raised rates.", "auto")
+
+    def test_offline_only_runs_concurrently_and_checkpoints_every_ten_items(self):
+        from threading import Barrier
+
+        rows = [{"text": f"Bitcoin daily trading volume reached {i}."} for i in range(22)]
+        barrier = Barrier(offline.SLOTS, timeout=3)
+        model = Mock(model_id=offline.MODEL_ID)
+        def translate(text, language):
+            if int(text.split()[-1].rstrip(".")) < offline.SLOTS:
+                barrier.wait()
+            return "市场成交量上涨。"
+
+        model.translate_chunk.side_effect = translate
+        counts = []
+        with patch.object(offline, "OfflineTranslator", return_value=model), \
+                patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError), \
+                redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False, offline_only=True,
+                                       checkpoint=lambda _: counts.append(sum("translation_zh" in r for r in rows)))
+        self.assertEqual(counts, [10, 20, 22])
+        self.assertEqual(stats["translated"], 22)
         model.close.assert_called_once()
 
     def test_ordinary_delivery_does_not_start_model_or_use_stale_local_translation(self):
