@@ -85,6 +85,7 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       SEND_ONCE_KEY: ${{ inputs.send_once_key }}
+      OFFLINE_ENABLED: ${{ vars.KOL_OFFLINE_FALLBACK || '1' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -267,7 +268,7 @@ jobs:
           fi
 
       - name: Cache offline translator separately
-        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && vars.KOL_OFFLINE_FALLBACK != '0' }}
+        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && env.OFFLINE_ENABLED == '1' }}
         continue-on-error: true
         uses: actions/cache@v6
         with:
@@ -276,7 +277,7 @@ jobs:
 
       - name: Verify optional offline translator
         id: offline
-        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && vars.KOL_OFFLINE_FALLBACK != '0' }}
+        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && env.OFFLINE_ENABLED == '1' }}
         timeout-minutes: 5
         continue-on-error: true
         env:

@@ -13,6 +13,30 @@ import x_kol_daily as kol
 
 
 class OfflineTranslationTests(unittest.TestCase):
+    def test_chinese_names_and_symbols_are_not_untranslated_prose(self):
+        for text in (
+            "据 Arthur Hayes 表示，BTC 市场正在恢复。",
+            "交易所的 BTC、ETH、SOL 和 USDT 库存都变了。",
+            "Tether CEO Paolo Ardoino 介绍了 QVAC SDK 和 WebAssembly。",
+            "美国 SEC 对 WisdomTree ETF 的决定已公布。",
+            "持有 4 BTC (约 18 万 USD)，同时将 ETH 转入 Hyperliquid。",
+            "地址 0x123456789abc 已转出 10 ETH，金额约 3 万 USDC。",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(kol.translation_needed({"text": text}))
+        for text in ("比特币消息：ETF approved.", "快讯：RATE CUT CANCELLED", "政策：No rate cut.",
+                     "市场动态：The Fed has not announced any changes.", "消息：Bitcoin Price Falls",
+                     "市场消息：I bought BTC.", "Bitcoin ETF market update."):
+            with self.subTest(text=text):
+                self.assertTrue(kol.translation_needed({"text": text}))
+
+    def test_resumed_chinese_post_does_not_keep_old_translation_error(self):
+        row = {"text": "听听 Arthur Hayes 怎么说，目前没有其他消息。", "translation_error": "unchanged"}
+        with patch.object(kol, "translate_source_to_zh", side_effect=AssertionError), redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows([row], 0, set(), persist=False, checkpoint=lambda _: None)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertNotIn("translation_error", row)
+
     def test_promo_tail_does_not_send_chinese_original_to_translator(self):
         chinese = "今天交易量增加，BTC 价格上涨 2%。"
         promo = "\n\n-------------------------\n#Bitget 来了就是VIP!Crypto、美股、CFD"

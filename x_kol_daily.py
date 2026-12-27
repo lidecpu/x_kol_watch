@@ -4918,19 +4918,26 @@ def is_mostly_english(text: str) -> bool:
     source = translation_signal_text(text)
     if is_token_only_text(source):
         return False
-    letters = re.findall(r"[A-Za-z]", source)
-    han = re.findall(r"[\u4e00-\u9fff]", source)
-    words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
-    if not han:
+    if not re.search(r"[\u4e00-\u9fff]", source):
+        words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
         return has_english_phrase(source) or any(
             len(word) >= 3 and word.lower() not in (
                 TOKEN_ONLY_TERMS | {"apr", "apy", "etf", "usd", "usdt", "usdc", "ai", "gm"}
             )
             for word in words
         )
-    return has_english_phrase(source) or (
-        len(letters) >= 20 and len(letters) >= len(han) * 4
-    )
+    # In Chinese posts, do not join names, addresses and ticker lists across
+    # punctuation into an apparent English sentence.
+    for phrase in re.findall(r"[A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*)+", source):
+        if not has_english_phrase(phrase):
+            continue
+        words = phrase.split()
+        if (len(words) >= 5 or any(w.islower() and len(w) > 1 for w in words)
+                or re.search(r"\b(?:a|the|is|are|was|has|have|will|no|not|never|buy|sell|bought|sold|"
+                             r"approved|rejected|cancelled|canceled|falls?|rises?|up|down|cut|raised|breaking|news)\b",
+                             phrase, re.I)):
+            return True
+    return False
 
 
 def load_json(path: Path, default: Any, *, strict: bool = False) -> Any:
@@ -5388,6 +5395,7 @@ def translate_rows(
     for row in rows:
         row_id = str(row.get("id") or "")
         if not translation_needed(row):
+            row.pop("translation_error", None)
             skipped += 1
             continue
         if limit > 0 and len(selected) >= limit and row_id not in priority_ids:
