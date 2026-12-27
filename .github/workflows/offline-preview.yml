@@ -1,0 +1,43 @@
+name: Offline translation check
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: Existing translation checkpoint key (no Telegram delivery)
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.6"
+      - uses: actions/cache/restore@v6
+        with:
+          path: cache
+          key: offline-readonly-${{ github.run_id }}
+          restore-keys: |
+            x-kol-cache-
+          fail-on-cache-miss: true
+      - uses: actions/cache@v6
+        with:
+          path: state/offline-en-zh
+          key: offline-en-zh-linux-x64-b13733-f6d5376-v1
+      - name: Verify model and runtime
+        run: python -B offline_translation.py --prepare
+      - name: Translate without sending or saving posts
+        env:
+          BATCH: ${{ inputs.batch }}
+        run: python -B -u offline_translation.py --preview-batch "$BATCH"

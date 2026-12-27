@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
@@ -5353,11 +5354,26 @@ def usable_chinese_translation(source: str, translated: str) -> bool:
     return translated.strip() != source.strip() or not is_mostly_english(source)
 
 
+def load_offline_translator(resources: ExitStack, budget: RecoveryBudget):
+    try:
+        from offline_translation import OfflineTranslator
+        model = OfflineTranslator(budget.deadline())
+    except Exception as exc:
+        print(f"[translation-offline] unavailable={type(exc).__name__}", file=sys.stderr, flush=True)
+        return None
+    resources.callback(model.close)
+    print(f"[translation-offline] model={model.model_id}", file=sys.stderr, flush=True)
+    return model
+
+
 def translate_rows(
     rows: list[dict[str, Any]], limit: int, priority_ids: set[str], *, persist: bool,
     budget_seconds: float = TRANSLATION_TOTAL_BUDGET_SECONDS,
     checkpoint: Callable[[dt.datetime | None], None] | None = None,
+    offline_fallback: bool = False, retry_at: dt.datetime | None = None,
 ) -> dict[str, int]:
+    if (offline_fallback or retry_at) and (persist or not checkpoint):
+        raise ValueError("offline translation requires an isolated delivery checkpoint")
     priority_needed = sum(
         1
         for row in rows
@@ -5409,11 +5425,19 @@ def translate_rows(
     workers = 1 if checkpoint else TRANSLATION_WORKERS
     pause = 1.0 if checkpoint else TRANSLATION_BATCH_PAUSE_SECONDS
     cooldowns = iter((120, 300))
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    offline = None
+    offline_attempted = False
+    with ExitStack() as resources, ThreadPoolExecutor(max_workers=workers) as executor:
+        if pending_items and retry_at and retry_at > cn_now():
+            offline_attempted = True
+            if offline_fallback:
+                offline = load_offline_translator(resources, translation_budget)
         while processed_items < len(pending_items):
+            if offline_attempted and not offline and retry_at and retry_at > cn_now():
+                break
             if translation_budget.remaining_seconds < 1.0:
                 if checkpoint:
-                    checkpoint(None)
+                    checkpoint(retry_at)
                 break
             batch = pending_items[processed_items:processed_items + workers]
             retry_delay = None
@@ -5424,6 +5448,7 @@ def translate_rows(
                         translate_source_to_zh,
                         str(item["translation_source"]),
                         str(item["source_language"]),
+                        **({"translate_chunk": offline.translate_chunk} if offline else {}),
                     ),
                 )
                 for item in batch
@@ -5435,24 +5460,34 @@ def translate_rows(
                     if not translation or not usable_chinese_translation(item["translation_source"], translation):
                         raise ValueError("missing Chinese translation or unchanged source")
                 except Exception as exc:
-                    if checkpoint and isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                    if checkpoint and not offline and isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                         minimum = next(cooldowns, None)
                         now = cn_now()
                         delay = translation_cooldown(exc, minimum or 600, now)
-                        checkpoint(now + dt.timedelta(seconds=delay))
+                        retry_at = now + dt.timedelta(seconds=delay)
+                        checkpoint(retry_at)
                         print(f"[translation-limit] HTTP 429 wait={delay}s completed={processed_items}/{len(pending_items)}",
                               file=sys.stderr, flush=True)
+                        if offline_fallback and not offline_attempted:
+                            offline_attempted = True
+                            offline = load_offline_translator(resources, translation_budget)
                         retry_delay = delay if minimum is not None else 0
                         break
+                    if offline and not isinstance(exc, ValueError):
+                        print(f"[translation-offline] stopped={type(exc).__name__}", file=sys.stderr, flush=True)
+                        checkpoint(retry_at)
+                        retry_delay = 0
+                        break
                     failed += len(item_rows)
+                    detail = "offline quality check failed" if offline else str(exc)[:120]
                     for row in item_rows:
-                        row["translation_error"] = f"{type(exc).__name__}: {exc}"
+                        row["translation_error"] = f"{type(exc).__name__}: {detail}"
                     first_row = item_rows[0]
                     print(
                         f"[translation-error] id={first_row.get('id') or tweet_id(first_row)} "
                         f"handle={first_row.get('handle') or '?'} "
                         f"rows={len(item_rows)} type={type(exc).__name__} "
-                        f"detail={str(exc)[:120]}",
+                        f"detail={detail}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -5462,17 +5497,24 @@ def translate_rows(
                     for row in item_rows:
                         row["translation_zh"] = translation
                         row["translation_version"] = TRANSLATION_VERSION
+                        if offline:
+                            row["translation_model"] = offline.model_id
+                        else:
+                            row.pop("translation_model", None)
                         row.pop("translation_error", None)
                     translated += len(item_rows)
                 processed_items += 1
             if retry_delay is not None:
+                if retry_delay and offline:
+                    continue
                 if not retry_delay or translation_budget.remaining_seconds < retry_delay + TRANSLATION_HTTP_TIMEOUT_SECONDS:
                     break
                 time.sleep(retry_delay)
+                retry_at = None
                 continue
             if checkpoint and (processed_items % 10 == 0 or processed_items == len(pending_items)):
-                checkpoint(None)
-            if processed_items < len(pending_items) and translation_budget.remaining_seconds > pause:
+                checkpoint(retry_at)
+            if not offline and processed_items < len(pending_items) and translation_budget.remaining_seconds > pause:
                 time.sleep(pause)
     if cache_changed and persist:
         save_json(TRANSLATION_CACHE, translation_cache)
@@ -5521,6 +5563,10 @@ def translation_needed(row: dict[str, Any]) -> bool:
     translation = str(row.get("translation_zh") or "")
     if not translation:
         return True
+    if row.get("translation_model"):
+        from offline_translation import MODEL_ID
+        if row["translation_model"] != MODEL_ID or row.get("translation_version") != TRANSLATION_VERSION:
+            return True
     source = URL_RE.sub("", normalize_translation_source(text)).strip()
     if not usable_chinese_translation(strip_promo_tail(source), translation):
         return True
@@ -5671,14 +5717,14 @@ def translation_request(text: str) -> tuple[str, str, str]:
     return key, translation_source, source_language
 
 
-def retry_translation_sentences(chunk: str, source_language: str) -> str:
+def retry_translation_sentences(chunk: str, source_language: str, translate_chunk: Callable[[str, str], str]) -> str:
     # Bound the extra requests and check each sentence before joining the translations.
     sentences = re.split(r"\s*\n\s*|(?<=[.!?。！？；;])\s+", chunk.strip())
     if not 2 <= len(sentences) <= 6:
         raise ValueError("translation changed protected values")
     parts = []
     for sentence in sentences:
-        result = translate_chunk_to_zh(sentence, source_language)
+        result = translate_chunk(sentence, source_language)
         if (not result.strip() or ALTERNATE_MARKER.search(result)
                 or TRANSLATION_MARKER.findall(result) != TRANSLATION_MARKER.findall(sentence)):
             raise ValueError("translation changed protected values")
@@ -5722,7 +5768,9 @@ def confirmed_phrase_order(chunk: str, first: str, second: str) -> bool:
     return True
 
 
-def translate_source_to_zh(translation_source: str, source_language: str) -> str:
+def translate_source_to_zh(translation_source: str, source_language: str, *,
+                           translate_chunk: Callable[[str, str], str] | None = None) -> str:
+    translate_chunk = translate_chunk or translate_chunk_to_zh
     literals = []
 
     def protect(match: re.Match[str]) -> str:
@@ -5738,21 +5786,21 @@ def translate_source_to_zh(translation_source: str, source_language: str) -> str
     parts = []
     for chunk in split_translation_source(masked):
         expected = TRANSLATION_MARKER.findall(chunk)
-        translated = translate_chunk_to_zh(chunk, source_language)
+        translated = translate_chunk(chunk, source_language)
         valid_order = TRANSLATION_MARKER.findall(translated) == expected
         if not valid_order:
             first = translated
             # A translator can repeat a placeholder as a pronoun. Retry only the
             # affected chunk, never guessing which occurrence should be removed.
             alternate = TRANSLATION_MARKER.sub(lambda m: f"[[KOL{m[1]}]]", chunk)
-            translated = translate_chunk_to_zh(alternate, source_language)
+            translated = translate_chunk(alternate, source_language)
             if TRANSLATION_MARKER.search(translated):
                 raise ValueError("unexpected translation marker")
             translated = ALTERNATE_MARKER.sub(lambda m: f"ZXQ{m[1]}QXZ", translated)
             valid_order = (TRANSLATION_MARKER.findall(translated) == expected
                            or confirmed_phrase_order(chunk, first, translated))
         if not translated.strip() or ALTERNATE_MARKER.search(translated) or not valid_order:
-            translated = retry_translation_sentences(chunk, source_language)
+            translated = retry_translation_sentences(chunk, source_language, translate_chunk)
         parts.append(TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated))
     return "\n\n".join(parts)
 
@@ -7657,9 +7705,11 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
         })
 
     print(f"[public-kol] run={run_id} as_of={now.isoformat()}", file=sys.stderr, flush=True)
+    offline_fallback = bool(recovery and os.environ.get("KOL_OFFLINE_FALLBACK") == "1")
+    retry_at = None
     if recovery and state and state.get("stage") == "translation" and not public_delivery_blocked(previous):
         retry_at = parse_cache_timestamp(state.get("retry_at"))
-        if retry_at and retry_at > cn_now():
+        if retry_at and retry_at > cn_now() and not offline_fallback:
             print(f"[translation-limit] paused until={retry_at.isoformat()}", file=sys.stderr, flush=True)
             return 2
         print("[translation-resume] using original scan", file=sys.stderr, flush=True)
@@ -7693,9 +7743,10 @@ def public_kol_preview(kols: list[dict[str, str]], args: argparse.Namespace) -> 
             def progress(retry_at: dt.datetime | None) -> None:
                 checkpoint(results, recovery, translating=True, retry_at=retry_at)
 
-            progress(None)
+            progress(retry_at)
         stats = translate_rows(tweets, args.translate_limit, set(), persist=False,
-                               budget_seconds=budget, checkpoint=progress)
+                               budget_seconds=budget, checkpoint=progress,
+                               offline_fallback=offline_fallback, retry_at=retry_at)
         checkpoint(results)
     omitted = 0
     if deliver and stats.get("failed") and not stats["deferred"]:

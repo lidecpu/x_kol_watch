@@ -1,0 +1,145 @@
+import datetime as dt
+import io
+import json
+import tempfile
+import unittest
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import offline_translation as offline
+import x_kol_daily as kol
+
+
+class OfflineTranslationTests(unittest.TestCase):
+    def test_reject_unverified_numbers_polarity_position_or_partial_markers(self):
+        for source, output in (
+            ("Bitcoin fell by 25 points.", "比特币跌了52点。"),
+            ("The Fed did not cut rates.", "美联储降息。"),
+            ("I opened a short position.", "我开了多仓。"),
+            ("BTC moved ZXQ0QXZ.", "BTC 转账 ZXQ0QXZ ZXQ。"),
+            ("BTC sold off.", "卖出 " + "重复的内容不应出现。" * 4),
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                offline.check_output(source, output)
+
+    def test_runtime_crash_defers_remaining_rows_and_closes_process(self):
+        rows = [{"text": f"Bitcoin trading has increased by {i} points."} for i in range(4)]
+        model = Mock(model_id=offline.MODEL_ID)
+        model.translate_chunk.side_effect = ["比特币交易量增加。", TimeoutError("internal data")]
+        saved = []
+        until = kol.cn_now() + dt.timedelta(minutes=5)
+        with patch.object(offline, "OfflineTranslator", return_value=model), \
+                patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError), redirect_stderr(io.StringIO()) as logs:
+            stats = kol.translate_rows(rows, 0, set(), persist=False, checkpoint=saved.append,
+                                       offline_fallback=True, retry_at=until)
+        self.assertEqual((stats["translated"], stats["failed"], stats["deferred"]), (1, 0, 3))
+        self.assertEqual(saved[-1], until)
+        self.assertNotIn("internal data", logs.getvalue())
+        model.close.assert_called_once()
+
+    def test_ordinary_delivery_does_not_start_model_or_use_stale_local_translation(self):
+        rows = [{"text": "Bitcoin ETF market news.", "translation_zh": "旧译文",
+                 "translation_model": "obsolete", "translation_version": kol.TRANSLATION_VERSION}]
+        with patch.object(offline, "OfflineTranslator", side_effect=AssertionError) as load, \
+                patch.object(kol, "translate_chunk_to_zh", return_value="比特币 ETF 市场新闻"), \
+                redirect_stderr(io.StringIO()):
+            kol.translate_rows(rows, 0, set(), persist=False, checkpoint=lambda _: None, offline_fallback=True)
+        load.assert_not_called()
+        self.assertNotIn("translation_model", rows[0])
+        self.assertIn("市场新闻", rows[0]["translation_zh"])
+
+    def test_invalid_model_never_loads_or_fetches_during_inference(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(offline, "MODEL_DIR", Path(folder)), \
+                patch.object(offline.urllib.request, "urlopen", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "invalid offline model"):
+                offline.OfflineTranslator(900)
+
+    def test_bad_download_cannot_replace_existing_file(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(offline, "MODEL_DIR", Path(folder)), \
+                patch.object(offline.urllib.request, "urlopen", return_value=io.BytesIO(b"bad")):
+            path = Path(folder) / offline.RUNTIME
+            path.write_text("old", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid offline file"):
+                offline.prepare_model()
+            self.assertEqual(path.read_text(encoding="utf-8"), "old")
+            self.assertFalse(list(Path(folder).glob("*.part")))
+
+    def test_mid_batch_429_retries_only_unfinished_rows_locally(self):
+        rows = [{"text": f"Market update for Bitcoin number {i}."} for i in range(75)]
+        rows.extend({"text": "中文行情"} for _ in range(34))
+        limited = urllib.error.HTTPError("https://example.org", 429, "", {"Retry-After": "300"}, None)
+        self.addCleanup(limited.close)
+        model = Mock(model_id=offline.MODEL_ID)
+        model.translate_chunk.return_value = "本地市场消息"
+        checkpoints = []
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=["已完成的译文", limited]) as google, \
+                patch.object(offline, "OfflineTranslator", return_value=model) as load, \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False, checkpoint=checkpoints.append,
+                                       offline_fallback=True)
+        self.assertEqual(google.call_count, 2)
+        load.assert_called_once()
+        self.assertEqual(model.translate_chunk.call_count, 74)
+        model.close.assert_called_once()
+        self.assertEqual(rows[0]["translation_zh"], "已完成的译文")
+        self.assertEqual(rows[1]["translation_model"], offline.MODEL_ID)
+        self.assertEqual((stats["translated"], stats["skipped"], stats["deferred"]), (75, 34, 0))
+        self.assertTrue(all(c.args[0] <= 1 for c in sleep.call_args_list))
+        self.assertTrue(checkpoints[0])
+        self.assertEqual(checkpoints[0], checkpoints[-1])
+
+    def test_unavailable_model_preserves_original_retry_policy(self):
+        rows = [{"text": "Bitcoin trading volume is rising."}]
+        limited = urllib.error.HTTPError("https://example.org", 429, "", {}, None)
+        self.addCleanup(limited.close)
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=[limited, "成交量上升"]) as google, \
+                patch.object(offline, "OfflineTranslator", side_effect=ImportError), \
+                patch.object(kol.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False, checkpoint=lambda _: None,
+                                       budget_seconds=900, offline_fallback=True)
+        self.assertEqual(stats["translated"], 1)
+        self.assertEqual(google.call_count, 2)
+        sleep.assert_called_once_with(120)
+
+    def test_alternate_markers_and_sentence_retry_never_return_to_google(self):
+        local = Mock(side_effect=["丢失", "仍然丢失", "买入 ZXQ0QXZ。", "卖出 ZXQ1QXZ。"])
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError):
+            output = kol.translate_source_to_zh("Bought 700 $BTC. Sold 15 $ETH.", "auto", translate_chunk=local)
+        self.assertIn("700枚 BTC", output)
+        self.assertIn("15枚 ETH", output)
+        self.assertEqual(local.call_count, 4)
+
+    def test_cooldown_resumes_offline_without_network_or_rescan(self):
+        now = dt.datetime(2026, 12, 28, 1, tzinfo=kol.CN_TZ)
+        roster = [{"name": "User", "handle": "@user", "user_id": "123"}]
+        tweet = {"text": "Bitcoin ETF trading volume increased after the announcement.",
+                 "handle": "@user", "url": "https://x.com/user/status/1234567890123456789",
+                 "created_at_ms": int(now.timestamp()*1000), "created_at": now.isoformat()}
+        argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", "retry"]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(
+            kol, SENT_STATE=Path(root)/"sent.json", STATE_DIR=Path(root), REPORT_DIR=Path(root), cn_now=lambda: now,
+        ), patch.object(kol, "parse_kols", return_value=roster), patch.object(kol.sys, "argv", argv), \
+                patch.dict(kol.os.environ, KOL_OFFLINE_FALLBACK="1", KOL_ONLY_RESEND="true", KOL_CONFIRMED_PAGE=""), \
+                patch.object(kol, "scan_public_kols", side_effect=AssertionError), \
+                patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError), \
+                patch.object(kol, "telegram_send_chunk") as send, patch.object(offline, "OfflineTranslator") as load, \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            path = Path(root)/"kol-scan.json"
+            kol.save_json(path, {"version": 1, "stage": "translation", "batch": "public-kol:retry",
+                                 "hours": 24, "limit": 0, "as_of": now.isoformat(),
+                                 "retry_at": (now + dt.timedelta(minutes=8)).isoformat(),
+                                 "results": [dict(roster[0], status="ok", tweets=[tweet])]})
+            load.side_effect = ImportError
+            self.assertEqual(kol.main(), 2)
+            self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["retry_at"])
+            send.assert_not_called()
+            load.side_effect = None
+            load.return_value.model_id = offline.MODEL_ID
+            load.return_value.translate_chunk.return_value = "公告发布后比特币 ETF 成交量增加。"
+            self.assertEqual(kol.main(), 0)
+            self.assertEqual(kol.main(), 0)
+            send.assert_called_once()
+            self.assertIn("成交量增加", send.call_args.args[0])
+            self.assertFalse(path.exists())
