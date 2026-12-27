@@ -7243,8 +7243,12 @@ def recover_public_delivery(
     checkpoint: Callable[[list[dict[str, Any]]], None], budget: RecoveryBudget,
 ) -> None:
     """Resume a blocked daily scan, never the translation or Telegram steps."""
-    for delay in (180, 420):
+    # Allow two more passes only while the provider is demonstrably recovering.
+    recovered = 0
+    for attempt, delay in enumerate((180, 420, 120, 180), 1):
         if not public_delivery_blocked(results):
+            return
+        if attempt > 2 and not recovered:
             return
         errors = {r["error"] for r in results if r["status"] == "error"}
         if errors - PUBLIC_RETRY_ERRORS or not errors & PUBLIC_TRANSIENT_ERRORS:
@@ -7270,6 +7274,9 @@ def recover_public_delivery(
             results[halted].pop("halted")
         public_scan_pass(targets, now, hours, limit, lambda _: checkpoint(results),
                          retrying=True, recovery_budget=budget)
+        recovered = sum(r["status"] == "ok" for r in targets)
+        print(f"[public-recovery] round={attempt} recovered={recovered}/{len(targets)}",
+              file=sys.stderr, flush=True)
 
 
 def public_scan_pass(
@@ -7282,16 +7289,23 @@ def public_scan_pass(
     cutoff = (now.timestamp() - hours * 3600) * 1000
     failures = 0
     transient_streak = 0
-    for index, result in enumerate(results, 1):
-        if result["status"] == "ok":
-            continue
-        if retrying and result["status"] == "error" and result.get("error") not in PUBLIC_RETRY_ERRORS:
-            continue
+    targets = [
+        (index, r) for index, r in enumerate(results, 1)
+        if r["status"] != "ok" and (only is None or r["handle"] in only)
+        and (not retrying or r["status"] != "error" or r.get("error") in PUBLIC_RETRY_ERRORS)
+    ]
+    if not retrying and cooldowns is not None:
+        # Resume a previous job's interruption without changing roster indices
+        # or the checkpoint order. Only the current pass can set a new halt.
+        for pos, (_, saved) in enumerate(targets, 1):
+            if saved.get("halted") and saved.get("error") in PUBLIC_TRANSIENT_ERRORS:
+                saved.pop("halted")
+                targets = targets[pos:] + targets[:pos]
+                break
+    for index, result in targets:
         if recovery_budget is not None and recovery_budget.remaining_seconds < 15:
             return True
         handle = result["handle"]
-        if only is not None and handle not in only:
-            continue
         cursor = result.pop("next_page", "")
         cursors = {cursor} if cursor else set()
         posts = {tweet_id(p): p for p in result["tweets"]}
@@ -7449,8 +7463,13 @@ def public_scan_pass(
             result["status"] = "ok"
         result.pop("halted", None)
         transient_streak = transient_streak + 1 if error in PUBLIC_TRANSIENT_ERRORS else 0
-        pause = next(cooldowns, 0) if cooldowns is not None and transient_streak >= 3 else 0
-        if stop or (failures >= 3 and not pause):
+        # A pass-ending streak is handled by the next scheduled recheck. Don't
+        # spend a shared cooldown when no request can follow it in this pass.
+        at_end = index == targets[-1][0]
+        can_cool = cooldowns is not None and transient_streak >= 3
+        pause = next(cooldowns, 0) if can_cool and not at_end else 0
+        recheck_tail = at_end and can_cool and only is None
+        if stop or (failures >= 3 and not pause and not recheck_tail):
             result["halted"] = True
         if checkpoint:
             checkpoint(results)
@@ -7462,7 +7481,7 @@ def public_scan_pass(
               file=sys.stderr, flush=True)
         if result.get("halted"):
             return True
-        if pause and (only is None or any(r["handle"] in only for r in results[index:])):
+        if pause:
             print(f"[public-cooldown] after={index} reason={error} wait={pause}s", file=sys.stderr, flush=True)
             time.sleep(pause)
             failures = transient_streak = 0

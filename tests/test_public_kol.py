@@ -285,6 +285,7 @@ class PublicKolTests(unittest.TestCase):
         for failed, waits in [
             ({30, 38, 41, 42, 44, 49, 50, 52, 53, 54}, [90]),
             ({1, 4, 7, 8, 9, 10, 11, 12}, [90, 180]),
+            ({63, 64, 65}, []),
         ]:
             with self.subTest(failed=failed):
                 self.check_daily_recovery(failed, waits)
@@ -1008,6 +1009,91 @@ class PublicKolTests(unittest.TestCase):
             send.assert_called_once()
             self.assertFalse((Path(root)/"kol-scan.json").exists())
             self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 90][:3], [90, 180, 360])
+
+    def test_dec27_rechecks_tail_before_repeating_earlier_failures(self):
+        roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 66)]
+        failed = [1, 3, 4, 5, 6, 7, 8, 10, 12, 15, 21, 25, 28, 30, 35, 38, 42, 45, 52, 53, 58, 60, 63, 64, 65]
+        recovered = {1, 3, 6, 12, 21, 25}
+        argv = ["kol", "--public-kol", "--public-retry", "--send", "--send-once-key", "20261227:24h:full"]
+        for restored in (False, True):
+            calls = []
+            waits = []
+            def fetch(handle, cursor):
+                i = int(handle.split(":")[1])
+                author = {"screen_name": f"user{i}", "id": str(i)}
+                if i == 38 and not cursor:
+                    return page(post(25, text="比特币 ETF 今日市场行情更新") | {"author": author}, cursor="more")
+                calls.append(i)
+                if i in failed and (calls.count(i) == 1 or (
+                    i not in recovered and (not restored or i <= 45 and calls.count(i) == 2)
+                )):
+                    raise error(500)
+                return page(post(90000+i) | {"author": author})
+
+            with self.subTest(restored=restored), tempfile.TemporaryDirectory() as root, patch.multiple(
+                kol, REPORT_DIR=Path(root), STATE_DIR=Path(root), SENT_STATE=Path(root)/"sent.json", cn_now=lambda: NOW,
+            ), patch.object(kol.sys, "argv", argv), patch.object(kol, "parse_kols", return_value=roster), \
+                    patch.object(kol, "fetch_public_page", side_effect=fetch) as request, \
+                    patch.object(kol.time, "sleep", side_effect=waits.append), \
+                    patch.object(kol.time, "monotonic", side_effect=lambda: sum(waits)), \
+                    patch.object(kol, "telegram_send_chunk") as send, redirect_stderr(io.StringIO()), \
+                    redirect_stdout(io.StringIO()):
+                code = kol.main()
+                self.assertEqual(calls[:65], list(range(1, 66)))
+                self.assertEqual([s for s in waits if s >= 30][:4], [90, 180, 30, 360])
+                self.assertLess(sum(waits), 1800)
+                self.assertTrue(all(i in failed for i in calls[65:]))
+                if restored:
+                    self.assertEqual(calls[65:90], failed)
+                    self.assertEqual(code, 0)
+                    send.assert_called_once()
+                    self.assertIn("比特币 ETF", send.call_args.args[0])
+                    self.assertEqual([c.args[1] for c in request.call_args_list if c.args[0] == "@id:38"],
+                                     ["", "more", "more", "more"])
+                else:
+                    self.assertEqual(code, 2)
+                    send.assert_not_called()
+                    saved = kol.load_json(Path(root)/"kol-scan.json", {})
+                    self.assertEqual(saved["results"][37]["next_page"], "more")
+                    self.assertEqual(saved["batch"], "public-kol:20261227:24h:full")
+
+    def test_productive_recovery_can_continue_but_stalls_stop(self):
+        for remaining, restriction, attempts in ((1800, None, 5), (700, None, 4), (1800, 429, 3)):
+            results = [dict(item, user_id=str(i), status="error", error="http_500", tweets=[])
+                       for i, item in enumerate(KOLS[:2], 1)]
+            replies = [error(500), error(500), error(restriction) if restriction else
+                       page(post() | {"author": {"screen_name": "Alice", "id": "1"}})]
+            if not restriction:
+                replies.append(error(500))
+                if remaining == 1800:
+                    replies.append(page(post() | {"author": {"screen_name": "Bob", "id": "2"}}))
+            with self.subTest(remaining=remaining, restriction=restriction), patch.object(
+                kol, "fetch_public_page", side_effect=replies,
+            ) as fetch, patch.object(kol.time, "sleep") as sleep, \
+                    patch.object(kol.time, "monotonic", side_effect=lambda: sum(c.args[0] for c in sleep.call_args_list)), \
+                    redirect_stderr(io.StringIO()):
+                kol.recover_public_delivery(results, NOW, 24, 0, lambda _: None, kol.RecoveryBudget(remaining))
+                self.assertEqual(fetch.call_count, attempts)
+                self.assertEqual(kol.public_delivery_blocked(results), bool(restriction or remaining == 700))
+
+    def test_saved_outage_resumes_after_last_stop_without_reordering_checkpoint(self):
+        roster = [item | {"user_id": str(i)} for i, item in enumerate(KOLS, 1)]
+        previous = [dict(item, status="error", error="http_500", tweets=[]) for item in roster]
+        previous[0]["next_page"] = "next"
+        previous[1]["halted"] = True
+        previous[2] = dict(roster[2], status="ok", tweets=[])
+        order = []
+        def fetch(handle, cursor):
+            i = int(handle.split(":")[1])
+            return page(post(i) | {"author": {"screen_name": roster[i-1]["name"], "id": str(i)}})
+
+        with patch.object(kol.time, "sleep"), patch.object(kol, "fetch_public_page", side_effect=fetch) as request, \
+                redirect_stderr(io.StringIO()):
+            rows = kol.scan_public_kols(roster, NOW, 24, 0, previous=previous, retry=True,
+                                        checkpoint=lambda items: order.append([r["handle"] for r in items]))
+        self.assertEqual([c.args for c in request.call_args_list], [("@id:4", ""), ("@id:1", "next"), ("@id:2", "")])
+        self.assertEqual(order, [[r["handle"] for r in roster]] * 3)
+        self.assertTrue(all(r["status"] == "ok" and not r.get("halted") for r in rows))
 
     def test_daily_recovery_is_bounded_and_stops_on_restriction(self):
         roster = [dict(name=f"User{i}", handle=f"@user{i}", user_id=str(i)) for i in range(1, 21)]
