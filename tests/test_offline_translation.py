@@ -70,6 +70,19 @@ class OfflineTranslationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             offline.check_output(normalized, "我可以在12月17日或1月5日购买吗？2026年10月。")
 
+    def test_local_labels_preserve_exact_values_and_reject_extra_or_dropped_fields(self):
+        model = offline.OfflineTranslator.__new__(offline.OfflineTranslator)
+        text = "Bought ZXQ0QXZ worth ZXQ1QXZ in 2026."
+        with patch.object(model, "infer", return_value="买入【A】，价值【B】，时间为2026。") as infer:
+            self.assertEqual(model.translate_chunk(text, "auto"), "买入ZXQ0QXZ，价值ZXQ1QXZ，时间为2026。")
+            self.assertEqual(infer.call_args.args[0], "Bought 【A】 worth 【B】 in 2026.")
+        for output in ("买入【A】，价值【B】。", "买入【A】【A】【B】2026。", "买入【D】【B】2026。",
+                       "买入【A】，价值2026，时间为【B】。"):
+            with self.subTest(output=output), patch.object(model, "infer", return_value=output), self.assertRaises(ValueError):
+                model.translate_chunk(text, "auto")
+        with self.assertRaises(ValueError):
+            model.translate_chunk("Buy 【A】 and ZXQ0QXZ", "auto")
+
     def test_runtime_crash_defers_remaining_rows_and_closes_process(self):
         rows = [{"text": f"Bitcoin trading has increased by {i} points."} for i in range(4)]
         model = Mock(model_id=offline.MODEL_ID)

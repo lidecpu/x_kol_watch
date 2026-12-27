@@ -5430,6 +5430,7 @@ def translate_rows(
     cooldowns = iter((120, 300))
     offline = None
     offline_attempted = False
+    queued = []
     with ExitStack() as resources, ThreadPoolExecutor(max_workers=slots) as executor:
         if pending_items and (offline_only or retry_at and retry_at > cn_now()):
             offline_attempted = True
@@ -5442,9 +5443,12 @@ def translate_rows(
                 if checkpoint:
                     checkpoint(retry_at)
                 break
-            batch = pending_items[processed_items:processed_items + (slots if offline else workers)]
+            # Keep the local decoder fed while consuming results in roster order.
+            # The small look-ahead bounds unfinished work on timeout or shutdown.
+            start = processed_items + len(queued)
+            batch = pending_items[start:processed_items + (slots * 2 if offline else workers)]
             retry_delay = None
-            futures = [
+            queued.extend(
                 (
                     item,
                     executor.submit(
@@ -5455,7 +5459,9 @@ def translate_rows(
                     ),
                 )
                 for item in batch
-            ]
+            )
+            take = 1 if offline else workers
+            futures, queued = queued[:take], queued[take:]
             for item, future in futures:
                 item_rows = list(item["rows"])
                 try:
@@ -5477,6 +5483,8 @@ def translate_rows(
                         retry_delay = delay if minimum is not None else 0
                         break
                     if offline and not isinstance(exc, ValueError):
+                        for _, pending in queued:
+                            pending.cancel()
                         print(f"[translation-offline] stopped={type(exc).__name__}", file=sys.stderr, flush=True)
                         checkpoint(retry_at)
                         retry_delay = 0
