@@ -658,6 +658,37 @@ class PublicKolTests(unittest.TestCase):
         self.assertTrue(all(len(p) <= kol.TELEGRAM_MESSAGE_LIMIT for p in pages))
         self.assertEqual(sum(kol.telegram_report_row_count(p) for p in pages), 7)
 
+    def test_short_market_updates_survive_filter_translation_and_pagination(self):
+        chinese = "比特币今天成交量增加。"
+        mixed = "现货交易量下降，USD 计价。"
+        english = "No rate cut."
+        for mode in ("full", "focus"):
+            args = kol.argparse.Namespace(telegram_mode=mode, telegram_per_kol=8, include_low_signal=False,
+                                          telegram_focus_per_kol=3, telegram_focus_limit=0)
+            tweets = [kol.public_post(post(i, text=text), "@Alice", NOW)
+                      for i, text in enumerate((chinese, mixed, english), 1)]
+            tweets[0]["translation_zh"] = "过期译文"
+            rows = kol.public_preview_rows([dict(KOLS[0], tweets=tweets)], args)
+            with self.subTest(mode=mode), patch.object(kol, "translate_chunk_to_zh", return_value="没有降息。") as tr:
+                self.assertEqual([r["tweet"]["text"] for r in rows], [chinese, mixed, english])
+                kol.translate_rows([r["tweet"] for r in rows], 1, set(), persist=False)
+                tr.assert_called_once_with(english, "en")
+                for style in ("digest", "list"):
+                    pages = kol.public_report_pages(kol.telegram_kol_blocks(rows, 0, style), 24, 20)
+                    report = "\n".join(pages)
+                    for body in (chinese, mixed, "没有降息。"):
+                        self.assertEqual(report.count(body), 1)
+                    self.assertNotIn("过期译文", report)
+
+    def test_short_news_filter_keeps_rate_decisions_but_not_chatter_or_ads(self):
+        for text in ("No rate hikes.", "RATE CUTS DELAYED", "Rates unchanged.", "利率不变。"):
+            with self.subTest(text=text):
+                self.assertFalse(kol.is_low_signal_row({"tweet": {"text": text}}))
+        for text in ("gm", "比特币", "$BTC $ETH", "晚安", "corporate cuts", "成交量抽奖",
+                     "Rate cut giveaway! Retweet to enter."):
+            with self.subTest(text=text):
+                self.assertFalse(kol.telegram_rows([dict(KOLS[0], tweets=[{"text": text}])], 8, False))
+
     def test_focus_deduplicates_cross_author_copy_and_limits_before_translation(self):
         shared = "Bitcoin ETF market news: institutions announce a new custody arrangement."
         rows = [

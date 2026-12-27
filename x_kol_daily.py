@@ -6098,6 +6098,8 @@ def build_report(results: list[dict[str, Any]], hours: int) -> str:
 IMPORTANT_TERMS = [
     "btc", "bitcoin", "eth", "ethereum", "sol", "hype", "mstr", "strategy",
     "etf", "fed", "fomc", "降息", "加息", "资金", "流入", "流出", "储备",
+    "rate cut", "rate cuts", "rate hike", "rate hikes", "rates unchanged", "rates on hold",
+    "利率不变", "利率不變", "维持利率", "維持利率", "成交量", "交易量",
     "抄底", "止盈", "回踩", "突破", "空单", "多单", "杠杆", "爆仓",
     "链上", "巨鲸", "持仓", "资金费率", "稳定币", "监管", "安全", "漏洞",
     "攻击", "洗钱", "lazarus", "drainer", "hack", "exploit", "blackrock",
