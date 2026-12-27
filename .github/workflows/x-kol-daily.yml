@@ -266,9 +266,28 @@ jobs:
             echo "::warning title=X KOL partial scan::$scan_error_count KOL scan(s) failed; see job summary"
           fi
 
+      - name: Cache offline translator separately
+        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && vars.KOL_OFFLINE_FALLBACK != '0' }}
+        continue-on-error: true
+        uses: actions/cache@v6
+        with:
+          path: state/offline-en-zh
+          key: offline-en-zh-linux-x64-b13733-f6d5376-v1
+
+      - name: Verify optional offline translator
+        id: offline
+        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && vars.KOL_OFFLINE_FALLBACK != '0' }}
+        timeout-minutes: 5
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ""
+          TELEGRAM_CHAT_ID: ""
+        run: python -B offline_translation.py --prepare
+
       - name: Prepare and send numbered public report
         if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
         env:
+          KOL_OFFLINE_FALLBACK: ${{ steps.offline.outcome == 'success' && '1' || '0' }}
           KOL_ONLY_RESEND: ${{ inputs.public_kol_only && 'true' || 'false' }}
           KOL_CONFIRMED_PAGE: ${{ inputs.confirmed_kol_page }}
         run: |
