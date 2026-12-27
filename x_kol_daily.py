@@ -5493,7 +5493,16 @@ def translate_rows(
                     detail = "offline quality check failed" if offline else str(exc)[:120]
                     for row in item_rows:
                         row["translation_error"] = f"{type(exc).__name__}: {detail}"
-                    if not offline_only:
+                    if offline_only:
+                        # Only aggregate categories, never the source, actor or exception detail.
+                        category = "other"
+                        for kind in ("numbers", "labels", "protected", "negation", "position",
+                                     "unchanged", "missing Chinese", "invalid offline", "incomplete", "unsupported"):
+                            if kind in str(exc):
+                                category = kind
+                                break
+                        print(f"[offline-check] rejected={category} rows={len(item_rows)}", file=sys.stderr)
+                    else:
                         first_row = item_rows[0]
                         print(
                             f"[translation-error] id={first_row.get('id') or tweet_id(first_row)} "
@@ -5787,9 +5796,13 @@ def confirmed_phrase_order(chunk: str, first: str, second: str) -> bool:
 
 
 def translate_source_to_zh(translation_source: str, source_language: str, *,
-                           translate_chunk: Callable[[str, str], str] | None = None) -> str:
-    translate_chunk = translate_chunk or translate_chunk_to_zh
+                           translate_chunk: Callable[[str, str, list[str]], str] | None = None) -> str:
     literals = []
+
+    def translate(text: str, language: str) -> str:
+        if translate_chunk is not None:
+            return translate_chunk(text, language, literals)
+        return translate_chunk_to_zh(text, language)
 
     def protect(match: re.Match[str]) -> str:
         literals.append(financial_literal(match))
@@ -5804,21 +5817,21 @@ def translate_source_to_zh(translation_source: str, source_language: str, *,
     parts = []
     for chunk in split_translation_source(masked):
         expected = TRANSLATION_MARKER.findall(chunk)
-        translated = translate_chunk(chunk, source_language)
+        translated = translate(chunk, source_language)
         valid_order = TRANSLATION_MARKER.findall(translated) == expected
         if not valid_order:
             first = translated
             # A translator can repeat a placeholder as a pronoun. Retry only the
             # affected chunk, never guessing which occurrence should be removed.
             alternate = TRANSLATION_MARKER.sub(lambda m: f"[[KOL{m[1]}]]", chunk)
-            translated = translate_chunk(alternate, source_language)
+            translated = translate(alternate, source_language)
             if TRANSLATION_MARKER.search(translated):
                 raise ValueError("unexpected translation marker")
             translated = ALTERNATE_MARKER.sub(lambda m: f"ZXQ{m[1]}QXZ", translated)
             valid_order = (TRANSLATION_MARKER.findall(translated) == expected
                            or confirmed_phrase_order(chunk, first, translated))
         if not translated.strip() or ALTERNATE_MARKER.search(translated) or not valid_order:
-            translated = retry_translation_sentences(chunk, source_language, translate_chunk)
+            translated = retry_translation_sentences(chunk, source_language, translate)
         parts.append(TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated))
     return "\n\n".join(parts)
 

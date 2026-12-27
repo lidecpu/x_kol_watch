@@ -19,7 +19,7 @@ import zipfile
 
 
 REVISION = "f6d5376be1edb4d416d56da11e5397a961aca8ae"
-MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v3"
+MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v4"
 MODEL_DIR = Path(__file__).resolve().parent / "state" / "offline-en-zh"
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
 BUILD = "b13733"
@@ -69,19 +69,29 @@ def prepare_model() -> None:
 
 PROMPT = (
     "将以下金融推文逐句翻译成简体中文，只输出译文，不要解释或回答问题。"
-    "保留原文换行、数字、币种和所有【A】、【B】等占位符。占位符必须逐一按原顺序保留，不可改变或省略。"
+    "保留所有换行、数字、单位和币种。所有【】内的内容必须原样保留并保持原顺序。"
 )
 MARKER = re.compile(r"ZXQ\d+QXZ|\[\[KOL\d+\]\]", re.I)
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
 FIELD = re.compile(MARKER.pattern + r"|0x[a-f\d]{4,}", re.I)
 ORDERED_VALUE = re.compile(MARKER.pattern + "|" + NUMBER.pattern, re.I)
-LABEL = re.compile(r"【\s*([A-Z]{1,2})\s*】", re.I)
+LABEL = re.compile(r"【[^【】\r\n]+】")
+GRAMMAR_FIELD = re.compile(LABEL.pattern + "|" + ORDERED_VALUE.pattern, re.I)
 MONTHS = {name: i for i, name in enumerate(
     "January February March April May June July August September October November December".split(), 1
 )}
 MONTHS.update({name[:3]: i for name, i in MONTHS.items()})
 MONTH = r"(?P<month>" + "|".join(MONTHS) + r")"
 DAY = r"(?P<day>0?[1-9]|[12][0-9]|3[01])(?:st|nd|rd|th)?"
+
+
+def value_grammar(text: str) -> str:
+    # Only program-generated labels and numeric tokens enter the grammar.
+    fields = GRAMMAR_FIELD.findall(text)
+    if len(fields) > 80:
+        raise ValueError("too many fields for offline decoding")
+    tokens = " ".join(json.dumps(v, ensure_ascii=False) + " part" for v in fields)
+    return f"root ::= part {tokens}\npart ::= [^0-9【】]*"
 
 
 def normalize_dates(text: str) -> str:
@@ -108,6 +118,8 @@ def check_output(text: str, output: str) -> None:
         raise ValueError("offline translation lost negation")
     if "PPI" in text and "CPI" not in text and re.search(r"消费者|居民消费", output):
         raise ValueError("offline translation confused price indices")
+    if re.search(r"\bunstaked\b", text, re.I) and not re.search(r"解除|取消|解押|赎回|撤出|解质押|退出质押", output):
+        raise ValueError("offline translation lost unstaking")
     for side, term in (("long", "多"), ("short", "空")):
         if re.search(rf"\b(?:{side} positions?|(?:went|go) {side})\b", text, re.I) and term not in output:
             raise ValueError("offline translation lost position direction")
@@ -200,6 +212,7 @@ class OfflineTranslator:
         reply = self.request("/v1/chat/completions", {
             "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
             "chat_template_kwargs": {"enable_thinking": False},
+            "grammar": value_grammar(text),
             "temperature": 0, "max_tokens": min(1400, max(96, len(text) + 32)),
         }, min(remaining, 210))
         try:
@@ -211,39 +224,43 @@ class OfflineTranslator:
             raise ValueError("incomplete offline output")
         return output
 
-    def translate_part(self, text: str) -> str:
+    def translate_part(self, text: str, literals: list[str]) -> str:
         values = []
 
         def protect(match):
-            index = len(values)
             values.append(match[0])
-            prefix = chr(64 + index // 26) if index >= 26 else ""
-            return "【" + prefix + chr(65 + index % 26) + "】"
+            if match[0].lower().startswith("0x"):
+                return f"【{match[0]}】"
+            index = int(NUMBER.search(match[0])[0])
+            if index >= len(literals):
+                raise ValueError("unknown financial marker")
+            return f"【{literals[index]}】"
 
         marked = FIELD.sub(protect, text)
         if not re.search("[A-Za-z]{2}", LABEL.sub("", marked)):
             return text
-        output = self.infer(marked)
+        output = self.infer(re.sub(r"\bunstaked\b", "解除了质押", marked, flags=re.I))
         labels = LABEL.findall(marked)
-        if labels != [label.upper() for label in LABEL.findall(output)] or MARKER.search(output):
+        if labels != LABEL.findall(output) or MARKER.search(output):
             raise ValueError("changed offline labels")
         remaining = iter(values)
         restored = LABEL.sub(lambda _: next(remaining), output)
         check_output(text, restored)
         return restored
 
-    def translate_chunk(self, text: str, language: str) -> str:
-        if language not in ("auto", "en") or "<|" in text or LABEL.search(text):
+    def translate_chunk(self, text: str, language: str, literals: list[str] | None = None) -> str:
+        if language not in ("auto", "en") or "<|" in text or "【" in text or "】" in text:
             raise ValueError("unsupported offline input")
+        literals = literals or []
         text = normalize_dates(text)
         parts = [s for s in re.split(r"\n+|(?<=[.!?。！？;])\s+", text.strip()) if s]
         if len(text) > 320 and len(parts) > 1:
-            return "\n".join(self.translate_chunk(part, language) for part in parts)
+            return "\n".join(self.translate_chunk(part, language, literals) for part in parts)
         try:
-            return self.translate_part(text)
+            return self.translate_part(text, literals)
         except ValueError:
             if 2 <= len(parts) <= 8:
-                return "\n".join(self.translate_part(part) for part in parts)
+                return "\n".join(self.translate_part(part, literals) for part in parts)
             if not FIELD.search(text):
                 raise
             # Retry the original protected representation, not a guessed repair.

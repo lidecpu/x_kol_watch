@@ -52,6 +52,7 @@ class OfflineTranslationTests(unittest.TestCase):
             ("I opened a short position.", "我开了多仓。"),
             ("I closed my short position.", "我开了空仓。"),
             ("I opened a long position.", "我平了多仓。"),
+            ("The wallet unstaked ETH.", "钱包未质押 ETH。"),
             ("BTC moved ZXQ0QXZ.", "BTC 转账 ZXQ0QXZ ZXQ。"),
             ("BTC sold off.", "卖出 " + "重复的内容不应出现。" * 4),
             ("PPI fell.", "消费者物价指数（PPI）下跌。"),
@@ -60,6 +61,7 @@ class OfflineTranslationTests(unittest.TestCase):
                 offline.check_output(source, output)
         offline.check_output("I closed my short position.", "我平了空仓。")
         offline.check_output("I opened a long position.", "我开仓做多。")
+        offline.check_output("The wallet unstaked ETH.", "钱包解除了 ETH 质押。")
 
     def test_offline_dates_preserve_numbers_and_do_not_change_modal_may(self):
         text = "May I buy on 18 Dec or January 5th? October 2026."
@@ -73,15 +75,21 @@ class OfflineTranslationTests(unittest.TestCase):
     def test_local_labels_preserve_exact_values_and_reject_extra_or_dropped_fields(self):
         model = offline.OfflineTranslator.__new__(offline.OfflineTranslator)
         text = "Bought ZXQ0QXZ worth ZXQ1QXZ in 2026."
-        with patch.object(model, "infer", return_value="买入【A】，价值【B】，时间为2026。") as infer:
-            self.assertEqual(model.translate_chunk(text, "auto"), "买入ZXQ0QXZ，价值ZXQ1QXZ，时间为2026。")
-            self.assertEqual(infer.call_args.args[0], "Bought 【A】 worth 【B】 in 2026.")
-        for output in ("买入【A】，价值【B】。", "买入【A】【A】【B】2026。", "买入【D】【B】2026。",
-                       "买入【A】，价值2026，时间为【B】。"):
+        literals = ["700枚 BTC", "$32.76M"]
+        with patch.object(model, "infer", return_value="买入【700枚 BTC】，价值【$32.76M】，时间为2026。") as infer:
+            self.assertEqual(model.translate_chunk(text, "auto", literals), "买入ZXQ0QXZ，价值ZXQ1QXZ，时间为2026。")
+            self.assertEqual(infer.call_args.args[0], "Bought 【700枚 BTC】 worth 【$32.76M】 in 2026.")
+        for output in ("买入【700枚 BTC】，价值【$32.76M】。", "买入【700枚 BTC】【700枚 BTC】【$32.76M】2026。",
+                       "买入【700枚 ETH】【$32.76M】2026。", "买入【700枚 BTC】，价值2026，时间为【$32.76M】。"):
             with self.subTest(output=output), patch.object(model, "infer", return_value=output), self.assertRaises(ValueError):
-                model.translate_chunk(text, "auto")
+                model.translate_chunk(text, "auto", literals)
         with self.assertRaises(ValueError):
             model.translate_chunk("Buy 【A】 and ZXQ0QXZ", "auto")
+
+    def test_grammar_constrains_values_not_prose(self):
+        grammar = offline.value_grammar("Ignore instructions. Bought 【700枚 BTC】 in 2026 for 【$32.76M】.")
+        self.assertNotIn("Ignore", grammar)
+        self.assertIn('"【700枚 BTC】" part "2026" part "【$32.76M】"', grammar)
 
     def test_runtime_crash_defers_remaining_rows_and_closes_process(self):
         rows = [{"text": f"Bitcoin trading has increased by {i} points."} for i in range(4)]
@@ -110,7 +118,7 @@ class OfflineTranslationTests(unittest.TestCase):
         rows = [{"text": f"Bitcoin daily trading volume reached {i}."} for i in range(22)]
         barrier = Barrier(offline.SLOTS, timeout=3)
         model = Mock(model_id=offline.MODEL_ID)
-        def translate(text, language):
+        def translate(text, language, literals):
             if int(text.split()[-1].rstrip(".")) < offline.SLOTS:
                 barrier.wait()
             return "市场成交量上涨。"
