@@ -72,6 +72,8 @@ class OfflineTranslationTests(unittest.TestCase):
     def test_reject_unverified_numbers_polarity_position_or_partial_markers(self):
         for source, output in (
             ("Bitcoin fell by 25 points.", "比特币跌了52点。"),
+            ("The balance was -125.50 BTC.", "余额为+125.50 BTC。"),
+            ("No rate cut.", "降息。"),
             ("The Fed did not cut rates.", "美联储降息。"),
             ("I opened a short position.", "我开了多仓。"),
             ("I closed my short position.", "我开了空仓。"),
@@ -85,6 +87,9 @@ class OfflineTranslationTests(unittest.TestCase):
                 offline.check_output(source, output)
         offline.check_output("I closed my short position.", "我平了空仓。")
         offline.check_output("I opened a long position.", "我开仓做多。")
+        offline.check_output("No rate cut.", "没有降息。")
+        offline.check_output("The balance was -125.50 BTC.", "余额为−125.50 BTC。")
+        offline.check_output("Ranked No. 1.", "排名第1。")
         offline.check_output("The wallet unstaked ETH.", "钱包解除了 ETH 质押。")
 
     def test_offline_dates_preserve_numbers_and_do_not_change_modal_may(self):
@@ -102,7 +107,7 @@ class OfflineTranslationTests(unittest.TestCase):
         literals = ["700枚 BTC", "$32.76M"]
         with patch.object(model, "infer", return_value="买入【700枚 BTC】，价值【$32.76M】，时间为2026。") as infer:
             self.assertEqual(model.translate_chunk(text, "auto", literals), "买入ZXQ0QXZ，价值ZXQ1QXZ，时间为2026。")
-            self.assertEqual(infer.call_args.args[0], "Bought 【700枚 BTC】 worth 【$32.76M】 in 2026.")
+            self.assertEqual(infer.call_args.args[0], "Bought 【700枚 BTC】 (价值：【$32.76M】) in 2026.")
         for output in ("买入【700枚 BTC】，价值【$32.76M】。", "买入【700枚 BTC】【700枚 BTC】【$32.76M】2026。",
                        "买入【700枚 ETH】【$32.76M】2026。", "买入【700枚 BTC】，价值2026，时间为【$32.76M】。"):
             with self.subTest(output=output), patch.object(model, "infer", return_value=output), self.assertRaises(ValueError):
@@ -157,6 +162,84 @@ class OfflineTranslationTests(unittest.TestCase):
         self.assertEqual(counts, [10, 20, 22])
         self.assertEqual(stats["translated"], 22)
         model.close.assert_called_once()
+
+    def test_only_rejected_translations_retry_locally_after_primary_queue(self):
+        unchanged = "Bitcoin ETF trading volume increased today."
+        rows = [{"text": text} for text in (
+            unchanged, "The Fed did not raise rates.", "Bought 700 $BTC.", unchanged, "原本就是中文。",
+        )]
+        events = []
+
+        def google(text, language):
+            events.append("google")
+            if text.startswith("Bought"):
+                return "买入了比特币。"
+            return unchanged if text == unchanged else "美联储未加息。"
+
+        def local(text, language, literals):
+            events.append("local")
+            return "比特币 ETF 成交量增加。" if text == unchanged else "买入 ZXQ0QXZ。"
+
+        model = Mock(model_id=offline.MODEL_ID)
+        model.translate_chunk.side_effect = local
+        saved = []
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=google), \
+                patch.object(offline, "OfflineTranslator", return_value=model) as load, \
+                patch.object(kol.time, "sleep"), redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 0, set(), persist=False, offline_fallback=True, budget_seconds=900,
+                                       checkpoint=lambda _: saved.append(sum("translation_error" in t for t in rows)))
+        self.assertEqual((stats["translated"], stats["skipped"], stats["failed"], stats["deferred"]), (4, 1, 0, 0))
+        self.assertEqual(events, ["google"] * 4 + ["local"] * 2)
+        self.assertEqual(rows[0]["translation_zh"], rows[3]["translation_zh"])
+        self.assertNotIn("translation_model", rows[1])
+        self.assertIn("700枚 BTC", rows[2]["translation_zh"])
+        self.assertEqual(saved[-1], 0)
+        load.assert_called_once()
+        model.close.assert_called_once()
+
+    def test_same_order_cannot_hide_a_reversed_coin_valuation(self):
+        source = "A whale bought 700 $BTC worth $32.76M."
+        for result in ("鲸鱼购买了价值ZXQ0QXZ的ZXQ1QXZ。", "鲸鱼买入 ZXQ0QXZ，价值 ZXQ1QXZ。"):
+            with self.subTest(result=result), patch.object(kol, "translate_chunk_to_zh", return_value=result):
+                if "价值ZXQ0" in result:
+                    with self.assertRaisesRegex(ValueError, "valuation"):
+                        kol.translate_source_to_zh(source, "auto")
+                else:
+                    translated = kol.translate_source_to_zh(source, "auto")
+                    self.assertIn("700枚 BTC，价值 $32.76M", translated)
+
+    def test_rate_limit_at_deadline_does_not_start_another_model(self):
+        limited = urllib.error.HTTPError("https://example.org", 429, "", {}, None)
+        self.addCleanup(limited.close)
+        with patch.object(kol.time, "monotonic", return_value=0) as clock, \
+                patch.object(offline, "OfflineTranslator", side_effect=AssertionError) as load, \
+                redirect_stderr(io.StringIO()):
+            def hit_limit(*args):
+                clock.return_value = 6
+                raise limited
+
+            with patch.object(kol, "translate_chunk_to_zh", side_effect=hit_limit):
+                stats = kol.translate_rows([{"text": "No rate cut."}], 0, set(), persist=False, budget_seconds=5,
+                                           offline_fallback=True, checkpoint=lambda _: None)
+            load.assert_not_called()
+            self.assertEqual(stats["deferred"], 1)
+
+    def test_rejected_retry_never_masks_failure_or_exceeds_remaining_time(self):
+        for failure in (ValueError("unverified"), TimeoutError(), ImportError()):
+            with self.subTest(kind=type(failure).__name__), patch.object(kol, "translate_chunk_to_zh", return_value="No rate cut."), \
+                    patch.object(offline, "OfflineTranslator") as load, patch.object(kol.time, "monotonic", return_value=100), \
+                    redirect_stderr(io.StringIO()):
+                if isinstance(failure, ImportError):
+                    load.side_effect = failure
+                else:
+                    load.return_value.translate_chunk.side_effect = failure
+                rows = [{"text": "No rate cut."}]
+                stats = kol.translate_rows(rows, 0, set(), persist=False, offline_fallback=True,
+                                           checkpoint=lambda _: None, budget_seconds=35)
+                self.assertLessEqual(load.call_args.args[0], 135)
+                self.assertEqual((stats["failed"], stats["deferred"]), (1, 0))
+                self.assertIn("translation_error", rows[0])
+                self.assertNotIn("translation_zh", rows[0])
 
     def test_ordinary_delivery_does_not_start_model_or_use_stale_local_translation(self):
         rows = [{"text": "Bitcoin ETF market news.", "translation_zh": "旧译文",

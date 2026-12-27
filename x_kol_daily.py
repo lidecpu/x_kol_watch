@@ -5361,16 +5361,50 @@ def usable_chinese_translation(source: str, translated: str) -> bool:
     return translated.strip() != source.strip() or not is_mostly_english(source)
 
 
-def load_offline_translator(resources: ExitStack, budget: RecoveryBudget):
+def load_offline_translator(resources: ExitStack, deadline: float):
     try:
         from offline_translation import OfflineTranslator
-        model = OfflineTranslator(budget.deadline())
+        model = OfflineTranslator(deadline)
     except Exception as exc:
         print(f"[translation-offline] unavailable={type(exc).__name__}", file=sys.stderr, flush=True)
         return None
     resources.callback(model.close)
     print(f"[translation-offline] model={model.model_id}", file=sys.stderr, flush=True)
     return model
+
+
+def accept_translation(item: dict[str, Any], translation: str, model_id: str | None) -> None:
+    if not translation or not usable_chinese_translation(item["translation_source"], translation):
+        raise ValueError("missing Chinese translation or unchanged source")
+    for row in item["rows"]:
+        row["translation_zh"] = translation
+        row["translation_version"] = TRANSLATION_VERSION
+        if model_id:
+            row["translation_model"] = model_id
+        else:
+            row.pop("translation_model", None)
+        row.pop("translation_error", None)
+
+
+def recover_rejected_translations(items, model, deadline: float) -> int:
+    """Best effort on already rejected items, never at the expense of pending work."""
+    model.deadline = deadline
+    recovered = 0
+    for item in items:
+        if time.monotonic() + 1 >= deadline:
+            break
+        try:
+            translation = translate_source_to_zh(
+                item["translation_source"], item["source_language"], translate_chunk=model.translate_chunk,
+            )
+            accept_translation(item, translation, model.model_id)
+        except ValueError:
+            continue
+        except Exception as exc:
+            print(f"[translation-repair] stopped={type(exc).__name__}", file=sys.stderr, flush=True)
+            break
+        recovered += len(item["rows"])
+    return recovered
 
 
 def translate_rows(
@@ -5438,12 +5472,13 @@ def translate_rows(
     cooldowns = iter((120, 300))
     offline = None
     offline_attempted = False
+    rejected = []
     queued = []
     with ExitStack() as resources, ThreadPoolExecutor(max_workers=slots) as executor:
         if pending_items and (offline_only or retry_at and retry_at > cn_now()):
             offline_attempted = True
-            if offline_only or offline_fallback:
-                offline = load_offline_translator(resources, translation_budget)
+            if (offline_only or offline_fallback) and translation_budget.remaining_seconds >= 1:
+                offline = load_offline_translator(resources, translation_budget.deadline())
         while processed_items < len(pending_items):
             if not offline and (offline_only or retry_at and retry_at > cn_now()):
                 break
@@ -5474,8 +5509,7 @@ def translate_rows(
                 item_rows = list(item["rows"])
                 try:
                     translation = future.result()
-                    if not translation or not usable_chinese_translation(item["translation_source"], translation):
-                        raise ValueError("missing Chinese translation or unchanged source")
+                    accept_translation(item, translation, offline.model_id if offline else None)
                 except Exception as exc:
                     if checkpoint and not offline and isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                         minimum = next(cooldowns, None)
@@ -5485,9 +5519,9 @@ def translate_rows(
                         checkpoint(retry_at)
                         print(f"[translation-limit] HTTP 429 wait={delay}s completed={processed_items}/{len(pending_items)}",
                               file=sys.stderr, flush=True)
-                        if offline_fallback and not offline_attempted:
+                        if offline_fallback and not offline_attempted and translation_budget.remaining_seconds >= 1:
                             offline_attempted = True
-                            offline = load_offline_translator(resources, translation_budget)
+                            offline = load_offline_translator(resources, translation_budget.deadline())
                         retry_delay = delay if minimum is not None else 0
                         break
                     if offline and not isinstance(exc, ValueError):
@@ -5498,6 +5532,8 @@ def translate_rows(
                         retry_delay = 0
                         break
                     failed += len(item_rows)
+                    if offline_fallback and not offline and isinstance(exc, ValueError):
+                        rejected.append(item)
                     detail = "offline quality check failed" if offline else str(exc)[:120]
                     for row in item_rows:
                         row["translation_error"] = f"{type(exc).__name__}: {detail}"
@@ -5523,14 +5559,6 @@ def translate_rows(
                 else:
                     translation_cache[str(item["key"])] = translation
                     cache_changed = True
-                    for row in item_rows:
-                        row["translation_zh"] = translation
-                        row["translation_version"] = TRANSLATION_VERSION
-                        if offline:
-                            row["translation_model"] = offline.model_id
-                        else:
-                            row.pop("translation_model", None)
-                        row.pop("translation_error", None)
                     translated += len(item_rows)
                 processed_items += 1
                 if checkpoint and (processed_items % 10 == 0 or processed_items == len(pending_items)):
@@ -5549,6 +5577,18 @@ def translate_rows(
                 continue
             if not offline and processed_items < len(pending_items) and translation_budget.remaining_seconds > pause:
                 time.sleep(pause)
+        if (rejected and processed_items == len(pending_items) and not over_limit
+                and translation_budget.remaining_seconds >= 5):
+            deadline = min(translation_budget.deadline(), time.monotonic() + 90)
+            if not offline_attempted:
+                offline = load_offline_translator(resources, deadline)
+            if offline:
+                recovered = recover_rejected_translations(rejected, offline, deadline)
+                translated += recovered
+                failed -= recovered
+                if recovered:
+                    checkpoint(retry_at)
+                print(f"[translation-repair] recovered={recovered} failed={failed}", file=sys.stderr, flush=True)
     if cache_changed and persist:
         save_json(TRANSLATION_CACHE, translation_cache)
     deferred = over_limit + sum(
@@ -5840,6 +5880,14 @@ def translate_source_to_zh(translation_source: str, source_language: str, *,
                            or confirmed_phrase_order(chunk, first, translated))
         if not translated.strip() or ALTERNATE_MARKER.search(translated) or not valid_order:
             translated = retry_translation_sentences(chunk, source_language, translate)
+        # Marker order alone cannot distinguish "X coins worth Y dollars"
+        # from "Y dollars worth X coins". Require the value to label the money.
+        for pair in re.finditer(r"ZXQ(\d+)QXZ\s+(?:worth|valued at)\s+ZXQ(\d+)QXZ", chunk, re.I):
+            quantity, money = pair.groups()
+            if "枚 " in literals[int(quantity)] and literals[int(money)].startswith("$"):
+                if not re.search(rf"ZXQ{quantity}QXZ[^。！？\n]*?(?:值|折合|约合|相当于)[^。！？\n]*?ZXQ{money}QXZ",
+                                 translated, re.I):
+                    raise ValueError("unverified coin valuation")
         parts.append(TRANSLATION_MARKER.sub(lambda m: literals[int(m[1])], translated))
     return "\n\n".join(parts)
 

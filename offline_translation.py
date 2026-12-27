@@ -19,7 +19,7 @@ import zipfile
 
 
 REVISION = "f6d5376be1edb4d416d56da11e5397a961aca8ae"
-MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v4"
+MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v5"
 MODEL_DIR = Path(__file__).resolve().parent / "state" / "offline-en-zh"
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
 BUILD = "b13733"
@@ -74,7 +74,7 @@ PROMPT = (
 MARKER = re.compile(r"ZXQ\d+QXZ|\[\[KOL\d+\]\]", re.I)
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
 FIELD = re.compile(MARKER.pattern + r"|0x[a-f\d]{4,}", re.I)
-ORDERED_VALUE = re.compile(MARKER.pattern + "|" + NUMBER.pattern, re.I)
+ORDERED_VALUE = re.compile(MARKER.pattern + r"|(?:(?<!\d)[+\-−])?" + NUMBER.pattern, re.I)
 LABEL = re.compile(r"【[^【】\r\n]+】")
 GRAMMAR_FIELD = re.compile(LABEL.pattern + "|" + ORDERED_VALUE.pattern, re.I)
 MONTHS = {name: i for i, name in enumerate(
@@ -107,14 +107,15 @@ def normalize_dates(text: str) -> str:
 
 def check_output(text: str, output: str) -> None:
     def numbers(value):
-        normalized = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", value)
+        normalized = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", value.replace("−", "-"))
         return ["marker" if MARKER.fullmatch(v) else v for v in ORDERED_VALUE.findall(normalized)]
 
     if not output or re.search(r"<[|/]|https?://|(.{8,80})\1{3,}|ZXQ|QXZ|\[\[KOL", MARKER.sub(" ", output), re.I):
         raise ValueError("invalid offline response")
     if numbers(text) != numbers(output):
         raise ValueError("offline translation changed numbers")
-    if re.search(r"\b(?:not|never|without|cannot)\b|n['’]t\b", text, re.I) and not re.search(r"[不未没无否勿别拒非]", output):
+    negative = re.search(r"\b(?:no(?!\.?\s*\d)|not|never|without|cannot)\b|n['’]t\b", text, re.I)
+    if negative and not re.search(r"[不未没无否勿别拒非]", output):
         raise ValueError("offline translation lost negation")
     if "PPI" in text and "CPI" not in text and re.search(r"消费者|居民消费", output):
         raise ValueError("offline translation confused price indices")
@@ -237,6 +238,8 @@ class OfflineTranslator:
             return f"【{literals[index]}】"
 
         marked = FIELD.sub(protect, text)
+        marked = re.sub(r"(【[^】]+枚 [A-Z]+】)\s+(?:worth|valued at)\s+(【\$[^】]+】)",
+                        r"\1 (价值：\2)", marked, flags=re.I)
         if not re.search("[A-Za-z]{2}", LABEL.sub("", marked)):
             return text
         output = self.infer(re.sub(r"\bunstaked\b", "解除了质押", marked, flags=re.I))
