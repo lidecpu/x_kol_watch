@@ -19,7 +19,7 @@ import zipfile
 
 
 REVISION = "f6d5376be1edb4d416d56da11e5397a961aca8ae"
-MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v5"
+MODEL_ID = f"qwen3.5-2b-q4:{REVISION}:v6"
 MODEL_DIR = Path(__file__).resolve().parent / "state" / "offline-en-zh"
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
 BUILD = "b13733"
@@ -256,6 +256,9 @@ class OfflineTranslator:
             raise ValueError("unsupported offline input")
         literals = literals or []
         text = normalize_dates(text)
+        if "\n" in text and re.search(r"(?m)^[ \t]*[•*-][ \t]+", text):
+            return "\n".join(self.translate_chunk(line, language, literals) if line.strip() else line
+                             for line in text.split("\n"))
         parts = [s for s in re.split(r"\n+|(?<=[.!?。！？;])\s+", text.strip()) if s]
         if len(text) > 320 and len(parts) > 1:
             return "\n".join(self.translate_chunk(part, language, literals) for part in parts)

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import unittest
@@ -148,7 +149,7 @@ class TranslationDetectionTests(unittest.TestCase):
             "Buy Bitcoin now.",
             "No rate cut.",
             "Approved!",
-            "比特币消息：ETF approved.",
+            "ETF approved.",
         ):
             with self.subTest(text=text):
                 self.assertTrue(kol.translation_needed({"text": text}))
@@ -163,7 +164,39 @@ class TranslationDetectionTests(unittest.TestCase):
             "#Bitcoin",
             "ETH 质押 APR 3.5%",
             "BTC突破70000美元",
+            "比特币消息：ETF approved.",
+            "今日快訊：The Fed has not announced any changes.",
+            "Bitcoin ETF volume increased after the announcement.\n附图",
+            "BTC вырос сегодня.",
             "https://example.com/english-news",
         ):
             with self.subTest(text=text):
                 self.assertFalse(kol.translation_needed({"text": text}))
+
+    def test_mixed_post_ignores_old_translations_and_bypasses_cache(self):
+        text = "快讯：The Block reports that trading has stopped."
+        row = {"text": text, "lang": "en"}
+        results = [{"tweets": [row]}]
+        stale = {"translation_zh": "错误旧译文", "translation_version": kol.TRANSLATION_VERSION}
+        with patch.object(kol, "load_json", return_value={"tweets": {kol.tweet_id(row): stale}}):
+            kol.apply_store_translations(results)
+        self.assertNotIn("translation_zh", row)
+        row.update(stale)
+        self.assertEqual(kol.tweet_body(row, 0), text)
+        report = kol.build_report(results, 24)
+        self.assertIn(text, report)
+        self.assertNotIn("错误旧译文", report)
+        self.assertNotIn("原文：", report)
+        with patch.object(kol, "load_json", side_effect=AssertionError), \
+                patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError):
+            self.assertEqual(kol.translate_to_zh(text), text)
+            self.assertEqual(kol.translate_source_to_zh(text, "auto"), text)
+
+    def test_only_english_consumes_translation_slots(self):
+        rows = [{"text": "市场消息：I bought BTC."}, {"text": "El precio sube.", "lang": "es"},
+                {"text": "No rate cut.", "lang": "en"}]
+        with patch.object(kol, "translate_source_to_zh", return_value="没有降息。") as translate, \
+                contextlib.redirect_stderr(io.StringIO()):
+            stats = kol.translate_rows(rows, 1, set(), persist=False)
+        self.assertEqual((stats["skipped"], stats["translated"]), (2, 1))
+        translate.assert_called_once_with("No rate cut.", "en")

@@ -13,6 +13,81 @@ import x_kol_daily as kol
 
 
 class OfflineTranslationTests(unittest.TestCase):
+    def test_chinese_prose_with_titles_and_finance_terms_stays_original(self):
+        for text in (
+            "今年主要研究的是 on-chain ipo 相关业务。",
+            "他在接受 No Priors 播客采访时谈到了人工智能。",
+            "公司创始人王先生（Will Wong）公布了计划。",
+            "据 The Block 报道，今年交易量增加。",
+            "消息：The Block reports that trading has stopped.",
+            "政策：No rate cut.",
+            "请问：Will BTC fall?",
+            "标题：On-chain IPO cancelled",
+        ):
+            row = {"text": text, "translation_error": "unchanged"}
+            with self.subTest(text=text), patch.object(kol, "translate_source_to_zh", side_effect=AssertionError), \
+                    redirect_stderr(io.StringIO()):
+                stats = kol.translate_rows([row], 0, set(), persist=False)
+                self.assertEqual(stats["skipped"], 1)
+                self.assertNotIn("translation_error", row)
+                self.assertEqual(kol.tweet_body(row, 0), text)
+        for text in ("The Block reports that trading has stopped.", "No rate cut.",
+                     "Will BTC fall?", "On-chain IPO cancelled", "The Block"):
+            with self.subTest(text=text):
+                self.assertTrue(kol.translation_needed({"text": text}))
+
+    def test_trade_binds_side_quantity_valuation_and_venue(self):
+        for side, verb in (("long", "做多"), ("short", "做空")):
+            text = f"A trader went {side} on 3.25 $ETH ($7K) on @Example_DEX at $2,150."
+            def translate(masked, language):
+                return masked.replace("A trader", "交易员").replace(" at ", "，开仓价为 ")
+
+            with self.subTest(side=side), patch.object(kol, "translate_chunk_to_zh", side_effect=translate):
+                output = kol.translate_source_to_zh(text, "auto")
+                self.assertIn(f"在 @Example_DEX {verb} 3.25枚 ETH（价值 $7K）", output)
+                self.assertEqual(output.count("$2,150"), 1)
+
+    def test_trade_pattern_does_not_invent_a_venue_or_drop_negation(self):
+        for source in ("A trader never went long on 20 $ETH ($30K) on @Example_DEX.",
+                       "A trader went long on 20 $ETH ($30K) on Monday."):
+            with self.subTest(source=source), patch.object(kol, "translate_chunk_to_zh", side_effect=lambda t, _: t):
+                result = kol.translate_source_to_zh(source, "auto")
+                self.assertIn("went long", result)
+                if "never" in source:
+                    self.assertIn("never", result)
+
+    def test_trade_update_preserves_duration_and_pnl_without_model_guessing(self):
+        text = ("Trader 0xAB09 went short on 3.25 $ETH ($7K) on @Example_DEX "
+                "near the top at $2,150 12 hours ago and is now down $350 (-5%).")
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=AssertionError):
+            self.assertEqual(kol.translate_source_to_zh(text, "en"),
+                             "交易员 0xAB09 于 12 小时前以接近顶部的价格 $2,150 "
+                             "在 @Example_DEX 做空 3.25枚 ETH（价值 $7K），目前浮亏 $350（-5%）。")
+        with patch.object(kol, "translate_chunk_to_zh", side_effect=lambda t, _: t):
+            for extra in (text + " This was not confirmed.", text.replace("-5%", "+5%")):
+                self.assertIn("is now down", kol.translate_source_to_zh(extra, "en"))
+
+    def test_short_bullets_preserve_price_roles_and_fund_flow(self):
+        model = offline.OfflineTranslator.__new__(offline.OfflineTranslator)
+        for flow, direction in (("inflows", "流入"), ("outflows", "流出")):
+            text = ("Market overview:\n\n• $BTC holding ~$70,100 after briefly tapping $72K\n"
+                    f"• $22M in fresh Spot Bitcoin ETF {flow}\n\nWatch risk closely.")
+            with self.subTest(flow=flow), patch.object(model, "infer", side_effect=["市场概况：", "注意风险。"]) as infer:
+                result = kol.translate_source_to_zh(text, "auto", translate_chunk=model.translate_chunk)
+                self.assertIn("BTC 目前维持在约 $70,100，此前曾短暂触及 $72K", result)
+                self.assertIn(f"比特币现货 ETF 新增{direction} $22M", result)
+                self.assertEqual(result.count("•"), 2)
+                self.assertIn("注意风险。", result)
+                self.assertEqual(infer.call_count, 2)
+
+    def test_nonstandard_bullet_retains_qualifiers_and_rejects_truncation(self):
+        model = offline.OfflineTranslator.__new__(offline.OfflineTranslator)
+        text = "• $22M in fresh Spot Bitcoin ETF inflows were NOT confirmed."
+        with patch.object(model, "infer", side_effect=ValueError("incomplete offline output")) as infer, \
+                self.assertRaises(ValueError):
+            kol.translate_source_to_zh(text, "auto", translate_chunk=model.translate_chunk)
+        self.assertTrue(infer.called)
+
     def test_chinese_names_and_symbols_are_not_untranslated_prose(self):
         for text in (
             "据 Arthur Hayes 表示，BTC 市场正在恢复。",
@@ -21,12 +96,14 @@ class OfflineTranslationTests(unittest.TestCase):
             "美国 SEC 对 WisdomTree ETF 的决定已公布。",
             "持有 4 BTC (约 18 万 USD)，同时将 ETH 转入 Hyperliquid。",
             "地址 0x123456789abc 已转出 10 ETH，金额约 3 万 USDC。",
+            "快讯：RATE CUT CANCELLED",
+            "市场动态：The Fed has not announced any changes.",
+            "消息：Bitcoin Price Falls",
+            "市场消息：I bought BTC.",
         ):
             with self.subTest(text=text):
                 self.assertFalse(kol.translation_needed({"text": text}))
-        for text in ("比特币消息：ETF approved.", "快讯：RATE CUT CANCELLED", "政策：No rate cut.",
-                     "市场动态：The Fed has not announced any changes.", "消息：Bitcoin Price Falls",
-                     "市场消息：I bought BTC.", "Bitcoin ETF market update."):
+        for text in ("RATE CUT CANCELLED", "I bought BTC.", "Bitcoin ETF market update."):
             with self.subTest(text=text):
                 self.assertTrue(kol.translation_needed({"text": text}))
 
@@ -42,7 +119,7 @@ class OfflineTranslationTests(unittest.TestCase):
         promo = "\n\n-------------------------\n#Bitget 来了就是VIP!Crypto、美股、CFD"
         self.assertFalse(kol.translation_needed({"text": chinese + promo}))
         self.assertEqual(kol.clean_report_text(chinese + promo), chinese)
-        english = "比特币行情：The market did not rally."
+        english = "The market did not rally."
         self.assertTrue(kol.translation_needed({"text": english + promo}))
         self.assertEqual(kol.translation_request(english + promo)[1], kol.normalize_translation_source(english))
         self.assertTrue(kol.translation_needed({"text": "#Bitget publishes its monthly market report."}))

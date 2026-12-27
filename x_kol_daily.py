@@ -168,7 +168,7 @@ TRANSLATION_TOTAL_BUDGET_SECONDS = 120.0
 PUBLIC_DELIVERY_TRANSLATION_BUDGET_SECONDS = 15 * 60
 TRANSLATION_BATCH_PAUSE_SECONDS = 0.25
 LEGACY_TRANSLATION_LIMIT = 4500
-TRANSLATION_VERSION = 4
+TRANSLATION_VERSION = 5
 # Keep the encoded GET request below Google's practical URL limit.
 TRANSLATION_CHUNK_LIMIT = 1600
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
@@ -4901,43 +4901,24 @@ def translation_signal_text(text: str) -> str:
     return re.sub(r"\b0x[0-9A-Fa-f]{8,}\b", "", source)
 
 
-def has_english_phrase(text: str) -> bool:
-    for segment in re.split(r"[\u4e00-\u9fff]+", translation_signal_text(text)):
-        words = re.findall(r"[A-Za-z][A-Za-z'-]*", segment)
-        symbols = TOKEN_ONLY_TERMS | {"apr", "apy", "etf", "usd", "usdt", "usdc", "ai", "gm"}
-        if (
-            len(words) >= 2
-            and sum(len(word) for word in words) >= 4
-            and any(word.lower() not in symbols for word in words)
-        ):
-            return True
-    return False
-
-
 def is_mostly_english(text: str) -> bool:
-    source = translation_signal_text(text)
+    body = strip_promo_tail(text)
+    # Check the entire post before removing links: Chinese can abut a URL.
+    if any(not c.isascii() and c.isalpha() and not unicodedata.name(c, "").startswith("LATIN ")
+           for c in normalize_translation_source(body)):
+        return False
+    source = translation_signal_text(body)
     if is_token_only_text(source):
         return False
-    if not re.search(r"[\u4e00-\u9fff]", source):
-        words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
-        return has_english_phrase(source) or any(
-            len(word) >= 3 and word.lower() not in (
-                TOKEN_ONLY_TERMS | {"apr", "apy", "etf", "usd", "usdt", "usdc", "ai", "gm"}
-            )
-            for word in words
-        )
-    # In Chinese posts, do not join names, addresses and ticker lists across
-    # punctuation into an apparent English sentence.
-    for phrase in re.findall(r"[A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*)+", source):
-        if not has_english_phrase(phrase):
-            continue
-        words = phrase.split()
-        if (len(words) >= 5 or any(w.islower() and len(w) > 1 for w in words)
-                or re.search(r"\b(?:a|the|is|are|was|has|have|will|no|not|never|buy|sell|bought|sold|"
-                             r"approved|rejected|cancelled|canceled|falls?|rises?|up|down|cut|raised|breaking|news)\b",
-                             phrase, re.I)):
-            return True
-    return False
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", source)
+    symbols = TOKEN_ONLY_TERMS | {"apr", "apy", "etf", "usd", "usdt", "usdc", "ai", "gm"}
+    phrase = len(words) >= 2 and sum(map(len, words)) >= 4
+    return any(word.lower() not in symbols and (phrase or len(word) >= 3) for word in words)
+
+
+def is_english_tweet(row: dict[str, Any]) -> bool:
+    language = str(row.get("lang") or "").lower().split("-", 1)[0]
+    return language in ("", "und", "en") and is_mostly_english(str(row.get("text") or ""))
 
 
 def load_json(path: Path, default: Any, *, strict: bool = False) -> Any:
@@ -5297,6 +5278,7 @@ def update_tweet_store(results: list[dict[str, Any]], stamp: str) -> dict[str, A
                 "created_at": tw.get("created_at", ""),
                 "created_at_ms": tw.get("created_at_ms", 0),
                 "text": tweet_text,
+                "lang": tw.get("lang") or "",
                 "translation_zh": tw.get("translation_zh") or existing_translation,
                 "url": tw.get("url", ""),
                 "external_urls": external_urls or list((existing or {}).get("external_urls") or []),
@@ -5623,16 +5605,23 @@ def apply_store_translations(results: list[dict[str, Any]]) -> None:
     for item in results:
         for tw in item.get("tweets", []):
             record = tweets.get(tweet_id(tw))
-            if record and record.get("translation_zh"):
+            if record and record.get("translation_zh") and is_english_tweet(tw):
                 tw["translation_zh"] = record["translation_zh"]
                 if record.get("translation_version"):
                     tw["translation_version"] = record["translation_version"]
 
 
+def displayed_translation(row: dict[str, Any]) -> str:
+    translation = str(row.get("translation_zh") or "")
+    if translation and row.get("text") and not is_english_tweet(row):
+        return ""
+    return translation
+
+
 def translation_needed(row: dict[str, Any]) -> bool:
-    text = str(row.get("text") or "")
-    if not is_mostly_english(strip_promo_tail(text)):
+    if not is_english_tweet(row):
         return False
+    text = str(row.get("text") or "")
     translation = str(row.get("translation_zh") or "")
     if not translation:
         return True
@@ -5784,9 +5773,7 @@ def translation_request(text: str) -> tuple[str, str, str]:
     translation_source = strip_promo_tail(URL_RE.sub("", source))
     if not translation_source:
         raise ValueError("empty translation source")
-    # Mixed Chinese/English posts must use auto-detection; forcing sl=en can
-    # make Google's endpoint reject otherwise valid long Chinese posts.
-    source_language = "auto"
+    source_language = "en"
     cache_source = f"v{TRANSLATION_VERSION}\0{source_language}\0{translation_source}"
     key = hashlib.sha256(cache_source.encode("utf-8")).hexdigest()
     return key, translation_source, source_language
@@ -5843,8 +5830,79 @@ def confirmed_phrase_order(chunk: str, first: str, second: str) -> bool:
     return True
 
 
+def bind_market_fields(masked: str, literals: list[str]) -> str:
+    """Bind roles before translation: preserving number order alone can still reverse their meaning."""
+    def bind(value: str) -> str:
+        literals.append(value)
+        return f"ZXQ{len(literals)-1}QXZ"
+
+    def position(m: re.Match[str]) -> str:
+        quantity, value, venue = (literals[int(m[key])] for key in ("qty", "value", "venue"))
+        if ("枚 " not in quantity or not value.startswith("$")
+                or not (venue.startswith("@") or venue in {"Hyperliquid", "Coinbase"})
+                or re.search(r"(?:\b(?:never|not|no)|n't)\b[^.!?\n]*$", m.string[:m.start()], re.I)):
+            return m[0]
+        side = "做多" if m["side"].lower() == "long" else "做空"
+        return bind(f"在 {venue} {side} {quantity}（价值 {value}）")
+
+    first_position = len(literals)
+    masked = re.sub(
+        r"\bwent (?P<side>long|short) (?:on )?ZXQ(?P<qty>\d+)QXZ "
+        r"\(ZXQ(?P<value>\d+)QXZ\) on ZXQ(?P<venue>\d+)QXZ(?!['’]s)",
+        position, masked, flags=re.I,
+    )
+
+    # A duration between price and PnL is not another financial marker.
+    trade = re.fullmatch(
+        r"Trader (?P<address>0x[0-9a-f]{4,40}) ZXQ(?P<position>\d+)QXZ "
+        r"near the (?P<level>top|bottom) at ZXQ(?P<price>\d+)QXZ "
+        r"(?P<age>\d+) (?P<unit>hour|day)s? ago and is now (?P<change>up|down) "
+        r"ZXQ(?P<pnl>\d+)QXZ \(ZXQ(?P<percent>\d+)QXZ\)\.?", masked, re.I,
+    )
+    if trade and int(trade["position"]) >= first_position:
+        entry, price, pnl, percent = (literals[int(trade[k])] for k in ("position", "price", "pnl", "percent"))
+        gain = trade["change"].lower() == "up"
+        if (price.startswith("$") and pnl.startswith("$") and percent.endswith("%")
+                and not percent.startswith("-" if gain else "+")):
+            unit = "小时" if trade["unit"].lower() == "hour" else "天"
+            level = "顶部" if trade["level"].lower() == "top" else "底部"
+            change = "浮盈" if gain else "浮亏"
+            return bind(f"交易员 {trade['address']} 于 {trade['age']} {unit}前以接近{level}的价格 {price} "
+                        f"{entry}，目前{change} {pnl}（{percent}）。")
+
+    def bullet(m: re.Match[str]) -> str:
+        if m["flow"]:
+            amount = literals[int(m["amount"])]
+            if not amount.startswith("$"):
+                return m[0]
+            asset = "比特币" if m["asset"].lower() == "bitcoin" else "以太坊"
+            direction = "流入" if m["flow"].lower() == "inflows" else "流出"
+            line = f"{asset}现货 ETF 新增{direction} {amount}"
+        else:
+            ticker, price = literals[int(m["ticker"])], literals[int(m["price"])]
+            if not re.fullmatch(r"[A-Z][A-Z0-9]{1,14}", ticker) or not price.startswith("$"):
+                return m[0]
+            line = f"{ticker} 目前维持在约 {price}"
+            if m["touch"]:
+                touched = literals[int(m["touch"])]
+                if not touched.startswith("$"):
+                    return m[0]
+                line += f"，此前曾短暂触及 {touched}"
+        return m["prefix"] + bind(line)
+
+    return re.sub(
+        r"^(?P<prefix>[ \t]*[•*-][ \t]+)(?:"
+        r"ZXQ(?P<amount>\d+)QXZ in fresh Spot (?P<asset>Bitcoin|Ethereum) ETF (?P<flow>inflows|outflows)"
+        r"|ZXQ(?P<ticker>\d+)QXZ (?:holding|steady) (?:~|around |near )ZXQ(?P<price>\d+)QXZ"
+        r"(?: after briefly (?:tapping|touching|hitting) ZXQ(?P<touch>\d+)QXZ)?"
+        r")[ \t]*$", bullet, masked, flags=re.I | re.M,
+    )
+
+
 def translate_source_to_zh(translation_source: str, source_language: str, *,
                            translate_chunk: Callable[[str, str, list[str]], str] | None = None) -> str:
+    if not is_mostly_english(translation_source):
+        return translation_source
     literals = []
 
     def translate(text: str, language: str) -> str:
@@ -5858,7 +5916,9 @@ def translate_source_to_zh(translation_source: str, source_language: str, *,
 
     if TRANSLATION_MARKER.search(translation_source) or ALTERNATE_MARKER.search(translation_source):
         raise ValueError("reserved translation marker in source")
-    masked = FINANCIAL_TOKEN.sub(protect, translation_source)
+    masked = bind_market_fields(FINANCIAL_TOKEN.sub(protect, translation_source), literals)
+    if marker := TRANSLATION_MARKER.fullmatch(masked):
+        return literals[int(marker[1])]
     if any(value.startswith(("多头：", "空头：")) for value in literals):
         # Keep "open positions" distinct from job vacancies in a trading summary.
         masked = re.sub(r"\bopen positions\b", "open trading positions", masked, flags=re.IGNORECASE)
@@ -5893,6 +5953,8 @@ def translate_source_to_zh(translation_source: str, source_language: str, *,
 
 
 def translate_to_zh(text: str) -> str:
+    if not is_mostly_english(text):
+        return text
     cache = load_json(TRANSLATION_CACHE, {}, strict=True)
     key, translation_source, source_language = translation_request(text)
     if key in cache:
@@ -5928,8 +5990,9 @@ def clean_report_text(text: str) -> str:
         "Track this whale with Hyperbot:": "在 Hyperbot 追踪该鲸鱼：",
         "Address:": "地址：",
     }
-    for old, new in replacements.items():
-        text = text.replace(old, new)
+    if is_mostly_english(text):
+        for old, new in replacements.items():
+            text = text.replace(old, new)
     text = strip_promo_tail(URL_RE.sub("", text))
     text = re.sub(r"\b(?:x\.com|twitter\.com)\s*/\s*\S+", "", text, flags=re.IGNORECASE)
     text = re.sub(r"地址[:：]\s*\S+(?:\s*…)?", "", text, flags=re.IGNORECASE)
@@ -6015,8 +6078,9 @@ def build_report(results: list[dict[str, Any]], hours: int) -> str:
             continue
         lines.append(f"## {item.get('name')} {item.get('handle')}")
         for index, tw in enumerate(tweets, 1):
-            body = clean_report_text(str(tw.get("translation_zh") or tw.get("text") or ""))
-            if tw.get("translation_zh"):
+            translation = displayed_translation(tw)
+            body = clean_report_text(str(translation or tw.get("text") or ""))
+            if translation:
                 original = clean_report_text(str(tw.get("text", "")))
                 if original:
                     body = f"{body}\n原文：{original}"
@@ -6071,7 +6135,7 @@ def tweet_body(tweet: dict[str, Any], limit: int) -> str:
     override = str(tweet.get("_body") or "")
     if override:
         return compact_text(override, limit)
-    return compact_text(str(tweet.get("translation_zh") or tweet.get("text") or ""), limit)
+    return compact_text(str(displayed_translation(tweet) or tweet.get("text") or ""), limit)
 
 
 def tweet_time_text(tweet: dict[str, Any]) -> str:
@@ -7293,6 +7357,7 @@ def public_post(
         return None
     return {
         "handle": handle, "text": text.strip(), "url": url, "external_urls": [url], "public_source": "FxEmbed",
+        "lang": str(row.get("lang") or ""),
         "created_at": created.isoformat(), "created_at_ms": round(created.timestamp() * 1000),
     }
 
