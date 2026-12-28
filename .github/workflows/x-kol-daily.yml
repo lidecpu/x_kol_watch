@@ -1,52 +1,34 @@
 name: X KOL Daily
-run-name: X KOL Daily ${{ inputs.send_once_key || github.event_name }}
+run-name: Market overview ${{ inputs.send_once_key || github.event_name }}
 
 on:
   workflow_dispatch:
     inputs:
-      public_kol_preview:
-        description: Check public KOL timelines only (no X login, translation or Telegram)
-        required: false
-        default: false
-        type: boolean
-      public_kol_delivery:
-        description: Send market overview and translated public KOL posts (requires send_once_key)
-        required: false
-        default: false
-        type: boolean
-      public_kol_only:
-        description: Send only translated public KOL posts after the market page (reuse its send_once_key)
-        required: false
-        default: false
-        type: boolean
-      confirmed_kol_page:
-        description: Only for interrupted public_kol_only delivery with the same key. Last page received (0 if none). Leave blank otherwise.
-        required: false
-        type: string
       market_preview:
-        description: Build a fresh market preview without sending Telegram
+        description: Preview the market overview without sending Telegram
         required: false
         default: false
         type: boolean
-      scan_kol:
-        description: Run the X KOL scan for a manual probe
-        required: false
-        default: false
-        type: boolean
-      send_kol:
-        description: Send the manual KOL probe report to Telegram
-        required: false
-        default: false
-        type: boolean
-      max_kols:
-        description: Maximum KOLs for a manual scan (0 scans all)
-        required: false
-        default: 0
-        type: number
       send_once_key:
         description: Stable Telegram idempotency key supplied by the trigger
         required: false
         type: string
+      # Keep accepting the deployed Worker's payload until its next deployment.
+      public_kol_delivery:
+        description: Legacy trigger (market overview only)
+        required: false
+        default: false
+        type: boolean
+      scan_kol:
+        description: Disabled legacy option (leave unchecked)
+        required: false
+        default: false
+        type: boolean
+      send_kol:
+        description: Disabled legacy option (leave unchecked)
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: x-kol-daily
@@ -57,56 +39,29 @@ permissions:
   contents: read
 
 jobs:
-  public-kol-preview:
-    if: ${{ github.ref == 'refs/heads/main' && inputs.public_kol_preview }}
+  market:
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.scan_kol && !inputs.send_kol }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
       - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14.6"
-      - name: Check public timelines
-        env:
-          MAX_KOLS: ${{ inputs.max_kols || '0' }}
-        run: python -B -u x_kol_daily.py --public-kol --public-retry --no-translate --no-send --max-kols "$MAX_KOLS"
-
-  scan:
-    if: ${{ github.ref == 'refs/heads/main' && !inputs.public_kol_preview }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      X_AUTH: ${{ inputs.scan_kol && !inputs.public_kol_delivery && !inputs.public_kol_only && secrets.X_AUTH || '' }}
-      X_CT0: ${{ inputs.scan_kol && !inputs.public_kol_delivery && !inputs.public_kol_only && secrets.X_CT0 || '' }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      SEND_ONCE_KEY: ${{ inputs.send_once_key }}
-      OFFLINE_ENABLED: ${{ vars.KOL_OFFLINE_FALLBACK || '1' }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
         with:
           python-version: "3.14.6"
           cache: pip
 
-      - name: Restore tweet cache
+      - name: Restore market data and delivery receipts
         uses: actions/cache/restore@v6
         with:
-          path: |
-            cache
+          path: cache
           key: x-kol-cache-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             x-kol-cache-
 
-      - name: Restore Playwright browser cache
-        if: ${{ !inputs.public_kol_only }}
+      - name: Restore CoinGlass browser cache
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
@@ -114,214 +69,54 @@ jobs:
           restore-keys: |
             playwright-${{ runner.os }}-chromium-
 
-      - name: Validate secrets
-        shell: bash
-        run: |
-          missing=0
-          for key in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
-            if [ -z "${!key}" ]; then
-              echo "::error::Missing required secret: $key"
-              missing=1
-            fi
-          done
-          exit "$missing"
-
-      - name: Install Playwright
-        if: ${{ !inputs.public_kol_only }}
+      - name: Install market dependencies
         run: |
           python -m pip install -r requirements.txt
           python -m playwright install chromium
 
-      - name: Send report
+      - name: Market overview
         shell: bash
         env:
-          KOL_CONFIRMED_PAGE: ${{ inputs.confirmed_kol_page }}
-          MAX_KOLS: ${{ inputs.max_kols || '0' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_ONCE_KEY: ${{ inputs.send_once_key }}
+          MARKET_PREVIEW: ${{ inputs.market_preview }}
+          LEGACY_TRIGGER: ${{ inputs.public_kol_delivery }}
         run: |
-          if [[ -n "$KOL_CONFIRMED_PAGE" && ( "${{ inputs.public_kol_only }}" != "true" || ! "$KOL_CONFIRMED_PAGE" =~ ^[0-9]{1,4}$ ) ]]; then
-            echo "::error::Page confirmation requires public_kol_only and a valid last received page."
-            exit 1
-          fi
-          if [ "${{ inputs.public_kol_delivery }}" = "true" ] || [ "${{ inputs.public_kol_only }}" = "true" ]; then
-            if [ "${{ inputs.public_kol_delivery }}" = "${{ inputs.public_kol_only }}" ] || \
-               [ "${{ inputs.market_preview }}" = "true" ] || [ "${{ inputs.scan_kol }}" = "true" ] || \
-               [ "${{ inputs.send_kol }}" = "true" ] || [ "$MAX_KOLS" != "0" ] || \
-               ! [[ "$SEND_ONCE_KEY" =~ ^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,100}$ ]]; then
-              echo "::error::Select a single public delivery mode, max_kols=0 and a send_once_key."
-              exit 1
-            fi
-            if [ "${{ inputs.public_kol_delivery }}" = "true" ]; then
-              cmd=(python x_kol_daily.py --market-only --send)
-              mode="market-before-public-kol"
-              MARKET_SEND_ONCE_KEY="$SEND_ONCE_KEY"
-              if ! [[ "$MARKET_SEND_ONCE_KEY" =~ ^[0-9]{8}:24h:full$ ]]; then
-                MARKET_SEND_ONCE_KEY="public-market:$MARKET_SEND_ONCE_KEY"
-              fi
-            else
-              echo "mode=public-kol-only; market page already sent"
-              exit 0
-            fi
-          elif [ "${{ inputs.scan_kol }}" = "true" ]; then
-            if [ "${{ inputs.send_kol }}" = "true" ]; then
-              cmd=(python x_kol_daily.py --send)
-              mode="kol-scan-and-send"
-            else
-              cmd=(python x_kol_daily.py --no-send)
-              mode="kol-scan-only"
-            fi
-            if ! [[ "$MAX_KOLS" =~ ^[0-9]+$ ]]; then
-              echo "::error::max_kols must be a non-negative integer"
-              exit 1
-            fi
-            cmd+=(--max-kols "$MAX_KOLS")
+          set -euo pipefail
+          cmd=(python -B -u x_kol_daily.py --market-only)
+          if [[ "$MARKET_PREVIEW" == true ]]; then
+            cmd+=(--no-send --telegram-preview)
           else
-            if [ "${{ inputs.market_preview }}" = "true" ]; then
-              cmd=(python x_kol_daily.py --market-only --no-send --telegram-preview)
-              mode="market-preview"
-            else
-              cmd=(python x_kol_daily.py --market-only --send)
-              mode="market-only"
+            : "${TELEGRAM_BOT_TOKEN:?Missing TELEGRAM_BOT_TOKEN}"
+            : "${TELEGRAM_CHAT_ID:?Missing TELEGRAM_CHAT_ID}"
+            if [[ "$LEGACY_TRIGGER" == true ]]; then
+              [[ "$SEND_ONCE_KEY" =~ ^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,100}$ ]] || exit 1
+              # Preserve the old market receipt key for non-daily triggers.
+              if ! [[ "$SEND_ONCE_KEY" =~ ^[0-9]{8}:24h:full$ ]]; then
+                SEND_ONCE_KEY="public-market:$SEND_ONCE_KEY"
+              fi
+            fi
+            cmd+=(--send)
+            if [[ -n "$SEND_ONCE_KEY" ]]; then
+              cmd+=(--send-once-key "$SEND_ONCE_KEY")
             fi
           fi
-          if [ "$mode" = "market-before-public-kol" ]; then
-            cmd+=(--send-once-key "$MARKET_SEND_ONCE_KEY")
-          elif [ -n "$SEND_ONCE_KEY" ]; then
-            cmd+=(--send-once-key "$SEND_ONCE_KEY")
-          fi
-          echo "mode=$mode"
-          printf 'command:'
-          printf ' %q' "${cmd[@]}"
-          printf '\n'
-
-          set -o pipefail
-          set +e
           "${cmd[@]}" 2>&1 | tee run.log
-          status="${PIPESTATUS[0]}"
-          set -e
-          market_summary="$(grep -F '{"market":' run.log | tail -n 1 || true)"
-          if [ -n "$market_summary" ]; then
-            {
-              echo "### Market data status"
-              echo
-              echo '```json'
-              echo "$market_summary"
-              echo '```'
-              echo
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$status" != "0" ]; then
-            {
-              echo "### X KOL watcher failed"
-              echo
-              echo '```text'
-              tail -n 200 run.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            tail -n 60 run.log | while IFS= read -r line; do
-              line="${line//'%'/'%25'}"
-              line="${line//$'\r'/'%0D'}"
-              line="${line//$'\n'/'%0A'}"
-              echo "::error title=X KOL watcher failed::$line"
-            done
-            exit "$status"
-          fi
 
+      - name: Market status
+        if: ${{ always() && hashFiles('run.log') != '' }}
+        run: |
           {
-            echo "### X KOL watcher completed"
-            echo
-            scan_summary="$(grep -F '{"scan":' run.log | tail -n 1 || true)"
-            if [ -n "$scan_summary" ]; then
-              echo "#### Scan summary"
-              echo
-              echo '```json'
-              echo "$scan_summary"
-              echo '```'
-              echo
-            fi
-            scan_errors="$(grep -F '[scan-error]' run.log || true)"
-            if [ -n "$scan_errors" ]; then
-              echo "#### Scan errors"
-              echo
-              echo '```text'
-              echo "$scan_errors"
-              echo '```'
-              echo
-            fi
-            scan_unavailable="$(grep -F '[scan-unavailable]' run.log || true)"
-            if [ -n "$scan_unavailable" ]; then
-              echo "#### Unavailable accounts"
-              echo
-              echo '```text'
-              echo "$scan_unavailable"
-              echo '```'
-              echo
-            fi
-            echo "#### Log tail"
-            echo
+            echo '### Market overview'
             echo '```text'
             tail -n 40 run.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$scan_errors" ]; then
-            scan_error_count="$(printf '%s\n' "$scan_errors" | grep -c .)"
-            echo "::warning title=X KOL partial scan::$scan_error_count KOL scan(s) failed; see job summary"
-          fi
 
-      - name: Cache offline translator separately
-        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && env.OFFLINE_ENABLED == '1' }}
-        continue-on-error: true
-        uses: actions/cache@v6
-        with:
-          path: state/offline-en-zh
-          key: offline-en-zh-linux-x64-b13733-f6d5376-v1
-
-      - name: Verify optional offline translator
-        id: offline
-        if: ${{ (inputs.public_kol_delivery || inputs.public_kol_only) && !inputs.confirmed_kol_page && env.OFFLINE_ENABLED == '1' }}
-        timeout-minutes: 5
-        continue-on-error: true
-        env:
-          TELEGRAM_BOT_TOKEN: ""
-          TELEGRAM_CHAT_ID: ""
-        run: python -B offline_translation.py --prepare
-
-      - name: Prepare and send numbered public report
-        if: ${{ success() && (inputs.public_kol_delivery || inputs.public_kol_only) }}
-        env:
-          KOL_OFFLINE_FALLBACK: ${{ steps.offline.outcome == 'success' && '1' || '0' }}
-          KOL_ONLY_RESEND: ${{ inputs.public_kol_only && 'true' || 'false' }}
-          KOL_CONFIRMED_PAGE: ${{ inputs.confirmed_kol_page }}
-        run: |
-          python -B -u x_kol_daily.py --public-kol --public-retry --send \
-            --send-once-key "$SEND_ONCE_KEY" --translate-limit 0 --telegram-mode full \
-            --telegram-per-kol 8 --telegram-style digest
-          python -B - <<'PY'
-          import json, os
-          from pathlib import Path
-          state = json.loads(Path("cache/sent.json").read_text(encoding="utf-8"))
-          record = state["sent"].get("public-kol:" + os.environ["SEND_ONCE_KEY"])
-          if not record or not record["completed"] or record["completed_chunks"] != record["total_chunks"]:
-              raise SystemExit("Incomplete public KOL delivery")
-          print("KOL delivery:", record["sent_at"], "messages:", record["completed_chunks"], "posts:", record["rows"])
-          PY
-
-      - name: Save tweet cache
-        if: ${{ always() && inputs.market_preview != true && hashFiles('cache/**') != '' }}
+      - name: Save market data and delivery receipts
+        if: ${{ always() && !inputs.market_preview && hashFiles('cache/**') != '' }}
         uses: actions/cache/save@v6
         with:
-          path: |
-            cache
+          path: cache
           key: x-kol-cache-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Upload run diagnostics
-        if: ${{ always() && !inputs.public_kol_delivery && !inputs.public_kol_only }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: x-kol-run-${{ github.run_id }}
-          retention-days: 14
-          if-no-files-found: ignore
-          path: |
-            run.log
-            reports/*.md
-            state/*.json
-            cache/sent.json

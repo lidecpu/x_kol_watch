@@ -1,18 +1,14 @@
 # X KOL Watch
 
-每天按 `kols.txt` 扫描最近 24 小时的公开 KOL 推文，过滤和翻译后采集市场全景，统一编号、首页在前，连续发送到 Telegram。
+每天北京时间 23:30 只发送市场全景首页到 Telegram。日报已停用 KOL 扫描、翻译和正文发送。名单和历史记录保留，不参与日报。
 
 这个仓库通过 Cloudflare Worker 定时触发 GitHub Actions，不需要在本地长期挂脚本。
 
 ## 功能
 
-- 每天北京时间 `23:30` 自动触发市场首页和中文 KOL 报告
-- 支持在 GitHub Actions 页面手动运行
-- 只翻译英文推文。去掉推广尾注后，正文只要含中文（包括中英混排）就保留原文，不调用在线或离线翻译，也不展示旧译文。
-- Telegram 按 KOL 分组发送，长内容自动拆分
+- 支持在 GitHub Actions 页面手动发送或预览市场首页
 - Telegram 首页显示 BTC/ETH 现价和 24H 涨跌、市场现货和合约、清算价、质押、稳定币、ETF、机构持仓、宏观日程、美国国债总额及各期限收益率
 - 定时任务同一天同模式只发送一次，避免重复发 Telegram
-- 过滤广告、抽奖、短回复、URL 残片、长钱包地址和单独币种词。含降息、加息、利率不变或成交量等市场信号的快讯不会仅因篇幅短而被过滤。
 
 市场现货总量优先使用 CoinGecko；其接口超时、限流、返回错误或成交量异常时改用 CoinPaprika 的全网美元 24H 成交量，报告标注备用来源。涨跌额和涨跌幅均取自同一来源，不与其他来源或历史缓存拼接。DEX 使用 DefiLlama，CEX 仍为全网减 DEX 的估算，两家数据源的覆盖范围可能不同。备用数据超过一小时、成交量异常或两源均失败时显示“暂不可用”，不填充虚假数值。
 
@@ -28,11 +24,9 @@ ETH 质押使用 Validator Queue 页面约数和页面更新时间，超过 24 �
 Settings -> Secrets and variables -> Actions -> Repository secrets
 ```
 
-添加以下 4 个 Secret：
+市场日报只需以下 2 个 Secret：
 
 ```text
-X_AUTH
-X_CT0
 TELEGRAM_BOT_TOKEN
 TELEGRAM_CHAT_ID
 ```
@@ -41,11 +35,12 @@ Secret 只填值本身，不要填 `KEY=value` 整行，也不要把 bot 名称�
 
 ## 手动运行
 
-### 市场首页和中文 KOL
+在 GitHub Actions 的 `X KOL Daily` 中运行 `main`，默认只发市场首页。仅预览时勾选 `market_preview`。旧 Worker 传入的 `public_kol_delivery` 只兼容首页发送；勾选 `scan_kol` 或 `send_kol` 将跳过任务。不要重跑旧版工作流。
 
-每日定时由 Worker 启用 `public_kol_delivery`，市场首页和 KOL 正文作为独立 Telegram 消息发送。首页先发，所以后续 KOL 扫描或翻译失败不影响首页。KOL 正文从第 1 页独立编号。
+本地预览：`python -B x_kol_daily.py --market-only --no-send --telegram-preview`。
 
-手动重跑整套流程时只勾选 `public_kol_delivery`，保留 `max_kols=0` 并填写唯一的 `send_once_key`；如果首页已经发送，只勾选 `public_kol_only` 并沿用原标识。首页保留 Worker 的日期标识；KOL 使用 `public-kol:` 前缀防重复。全部账号均已尝试且仅有不超过 10% 的可补查缺项时，发送已核验内容并注明缺项。遇到访问限制、连续服务故障未恢复、未检查账号、翻译未完成或无正文时不发送 KOL 正文，不回滚首页。进度不完整时先核对记录，不换新标识重发。
+<details>
+<summary>历史 KOL 流程（已停用，旧版 Actions 参数和操作说明不再适用）</summary>
 
 ### 补发与回执
 
@@ -143,12 +138,14 @@ python x_kol_daily.py --cloudflare-cdp-probe --cookie-cdp-url "<VERIFIED_LOCAL_C
 
 `--cookie-cdp-url` 表示明确同意将两个 X 登录 Cookie 发给 Cloudflare 官方服务。程序先核验 `szwechat8` 数据目录，其他配置直接停止；不替换 `.env` 或浏览器 Cookie，不关闭用户 Chrome，只关闭核验标签页和本次云端会话。KOL 页面访问、滚动和搜索在 Cloudflare 执行，本机 Chrome 只提供临时登录态。结果中的 `bounded_scan` 表示受条数、滚动次数和时间预算限制，不承诺全量覆盖；失败不重试，不影响定时任务。
 
+</details>
+
 ## Cloudflare 定时触发
 
 `cloudflare-worker/` 是触发 GitHub Actions 的 Worker：
 
 - `wrangler.toml` 配置 Worker 名称和北京时间 `23:30` 对应的 UTC cron：`30 15 * * *`
-- `src/index.js` 定时触发时传入 `public_kol_delivery=true`，手动 `POST` 仍只发送市场全景。
+- 定时触发和通过鉴权的手动 `POST` 均只发送市场首页，沿用原日期防重复标识。
 - Worker 会忽略超过 24 小时且没有 job 的孤立排队运行，并传入按北京时间日期生成的稳定 `send_once_key`，避免旧运行恢复后重复发送 Telegram
 - Worker Secret 需要配置 `GITHUB_TOKEN` 和 `RUN_KEY`
 - `GET` 仅用于健康检查；手动触发必须使用 `POST` 并通过 `X-Run-Key` 请求头传递 `RUN_KEY`
