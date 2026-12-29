@@ -1250,7 +1250,7 @@ def parse_bitmine_eth_release(release_page: str, listed_date: dt.date) -> dict[s
         text,
         re.IGNORECASE,
     )
-    if not all((holdings_match, change_match, supply_match, staked_match, as_of_match, disclosure_match)):
+    if not all((holdings_match, supply_match, staked_match, as_of_match, disclosure_match)):
         raise ValueError("incomplete BitMine ETH holdings release")
     holdings_value = float(holdings_match[1].replace(",", ""))
     if holdings_match[2]:
@@ -1259,13 +1259,14 @@ def parse_bitmine_eth_release(release_page: str, listed_date: dt.date) -> dict[s
         "record_date": dt.datetime.strptime(" ".join(disclosure_match.groups()), "%b %d %Y").date(),
         "holdings_as_of": dt.datetime.strptime(as_of_match[1], "%B %d, %Y").date(),
         "holdings": int(holdings_value),
-        "change": int(change_match[1].replace(",", "")),
+        "change": int(change_match[1].replace(",", "")) if change_match else None,
+        "rounded_holdings": bool(holdings_match[2]),
         "supply_percent": float(supply_match[1]),
         "staked": int(staked_match[1].replace(",", "")),
     }
     if not (
         record["holdings_as_of"] <= record["record_date"] == listed_date <= cn_now().date()
-        and 0 <= record["change"] <= record["holdings"]
+        and (record["change"] is None or 0 <= record["change"] <= record["holdings"])
         and 0 < record["supply_percent"] <= 100
         and 0 < record["staked"] <= record["holdings"]
     ):
@@ -1329,13 +1330,27 @@ def fetch_bitmine_eth() -> dict[str, Any]:
     try:
         listed_date, release_url = latest_bitmine_release()
         release_page = read_bitmine_source(release_url, "Mozilla/5.0").decode("utf-8", "replace")
-        return parse_bitmine_eth_release(release_page, listed_date)
+        record = parse_bitmine_eth_release(release_page, listed_date)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         if isinstance(exc, urllib.error.HTTPError):
             exc.close()
         stage = "listing" if listed_date is None else "release"
         print(f"[bitmine-primary-error] {stage} {type(exc).__name__}: {exc}; trying SEC", file=sys.stderr)
-    return fetch_bitmine_eth_sec(listed_date)
+        record = fetch_bitmine_eth_sec(listed_date)
+
+    # A net change is not a purchase. Compare only exact balances one week apart.
+    if record["change"] is None and not record.get("rounded_holdings"):
+        week = dt.timedelta(days=7)
+        try:
+            previous = fetch_bitmine_eth_sec(record["record_date"] - week)
+            if (not previous.get("rounded_holdings")
+                    and previous["holdings_as_of"] == record["holdings_as_of"] - week):
+                record["weekly_delta"] = record["holdings"] - previous["holdings"]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            print(f"[bitmine-comparison-error] {type(exc).__name__}: {exc}", file=sys.stderr)
+    return record
 
 
 def parse_etf_flow_millions(value: str) -> float | None:
@@ -2387,11 +2402,17 @@ def fetch_stablecoin_summary(*, persist: bool = True) -> str:
         holdings_as_of = bitmine_eth.get("holdings_as_of", bitmine_eth["record_date"])
         if isinstance(holdings_as_of, str):
             holdings_as_of = dt.date.fromisoformat(holdings_as_of)
+        if bitmine_eth.get("change") is not None:
+            change_text = f"本周购入 {bitmine_eth['change']:,}枚"
+        elif bitmine_eth.get("weekly_delta") is not None:
+            change_text = f"较上周 {bitmine_eth['weekly_delta']:+,}枚"
+        else:
+            change_text = "较上周 暂不可用"
         bitmine_lines.extend([
             "BitMine（BMNR）",
             f"ETH持仓 {bitmine_eth['holdings'] / 1e4:.2f}万枚 | "
             f"持仓截至 {holdings_as_of.strftime('%m-%d')}（{record_date}披露） | "
-            f"持仓变化 {bitmine_eth['change'] / 1e4:+.2f}万枚"
+            f"{change_text}"
             + (" | 来源 SEC" if bitmine_eth.get("source") == "SEC" else ""),
             f"供应占比 {compact_percent(bitmine_eth['supply_percent'])} | "
             f"已质押 {bitmine_eth['staked'] / 1e4:.2f}万枚",

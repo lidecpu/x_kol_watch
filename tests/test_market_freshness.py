@@ -334,6 +334,34 @@ class TreasuryDateTests(unittest.TestCase):
 
 
 class HoldingsSourceTests(unittest.TestCase):
+    def test_bitmine_missing_purchase_sentence_keeps_holdings_and_checks_previous_week(self):
+        day = dt.date(2026, 12, 28)
+        page = (self.bitmine_release.replace(b"November 30", b"December 28")
+                .replace(b"November 29", b"December 27").replace(b"6,093,204", b"6,117,059")
+                .replace(b"4.98%", b"5%").replace(b"Over the past week, we acquired 7,640 ETH.", b""))
+        prior = {"record_date": day - dt.timedelta(days=7), "holdings_as_of": dt.date(2026, 12, 20),
+                 "holdings": 6115953}
+        for previous, expected in (
+            (prior, 1106), (prior | {"holdings": 6117060}, -1),
+            (prior | {"holdings_as_of": dt.date(2026, 12, 19)}, None),
+            (prior | {"rounded_holdings": True}, None), (TimeoutError(), None),
+        ):
+            with self.subTest(previous=previous), patch.object(market, "cn_now", return_value=dt.datetime(2026, 12, 29)), \
+                    patch.object(market, "latest_bitmine_release", return_value=(day, "release")), \
+                    patch.object(market, "read_bitmine_source", return_value=page), \
+                    patch.object(market, "fetch_bitmine_eth_sec", side_effect=[previous]) as sec:
+                row = market.fetch_bitmine_eth()
+                sec.assert_called_once_with(prior["record_date"])
+                self.assertEqual((row["holdings"], row["staked"], row["supply_percent"]), (6117059, 5227037, 5))
+                self.assertIsNone(row["change"])
+                self.assertEqual(row.get("weekly_delta"), expected)
+
+    def test_bitmine_missing_purchase_sentence_does_not_relax_core_checks(self):
+        page = self.bitmine_release.decode().replace("Over the past week, we acquired 7,640 ETH.", "")
+        for bad in (page.replace("5,227,037", "9,000,000"), page.replace("4.98%", "unknown")):
+            with self.assertRaises(ValueError):
+                market.parse_bitmine_eth_release(bad, dt.date(2026, 11, 30))
+
     bitmine_submissions = "https://data.sec.gov/submissions/CIK0001829311.json"
     bitmine_primary = "https://www.sec.gov/Archives/edgar/data/1829311/000149315226054588/form8-k.htm"
     bitmine_filings = {
@@ -713,6 +741,17 @@ class MarketInputsTests(unittest.TestCase):
 
 
 class GlobalVolumeRenderingTests(unittest.TestCase):
+    def test_bitmine_can_render_without_acquisition_amount(self):
+        record = {"record_date": dt.date(2026, 12, 28), "holdings_as_of": dt.date(2026, 12, 27),
+                  "holdings": 6117059, "staked": 5227037, "supply_percent": 5, "change": None, "source": "SEC"}
+        for delta, label in ((1106, "较上周 +1,106枚"), (-1, "较上周 -1枚"), (0, "较上周 +0枚"),
+                             (None, "较上周 暂不可用")):
+            with self.subTest(delta=delta):
+                summary = self._summary(self._volume(), fetch_bitmine_eth=lambda: record | {"weekly_delta": delta})
+                self.assertIn("ETH持仓 611.71万枚 | 持仓截至 12-27（12-28披露）", summary)
+                self.assertIn(label + " | 来源 SEC", summary)
+                self.assertNotIn("BitMine持仓", summary)
+
     def _summary(self, global_volume, dex_volume=None, **overrides):
         dex_volume = dex_volume or {
             "current": 1e10, "delta": 2e9, "percent": 25.0,
